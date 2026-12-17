@@ -1,8 +1,9 @@
 ﻿# cargo 按空格拆分 RUSTFLAGS，路径含空格时必须用单元分隔符传递独立参数。
-param([Parameter(Mandatory)][string]$Root)
+param([Parameter(Mandatory)][string]$Root, [string]$Version)
 
 $ErrorActionPreference = 'Stop'
 $previous = $env:CARGO_ENCODED_RUSTFLAGS
+$previousVersion = $env:BTCQ_BUILD_VERSION
 $separator = [char]31
 Push-Location -LiteralPath $Root
 try {
@@ -27,9 +28,11 @@ try {
         }
     }
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $separator
+    $env:BTCQ_BUILD_VERSION = if ($Version) { $Version } else { $null }
     & cargo build --release --locked -p desktop
     if ($LASTEXITCODE -ne 0) { throw '桌面程序构建失败' }
 } finally {
+    $env:BTCQ_BUILD_VERSION = $previousVersion
     Pop-Location
     if ($null -eq $previous) { Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue }
     else { $env:CARGO_ENCODED_RUSTFLAGS = $previous }

@@ -1,0 +1,24 @@
+1 VERSIONINFO
+FILEVERSION @NUMBERS@
+PRODUCTVERSION @NUMBERS@
+FILEOS 0x40004L
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "BTCQuant contributors\0"
+            VALUE "FileDescription", "BTCQuant Desktop\0"
+            VALUE "FileVersion", "@FILE_VERSION@\0"
+            VALUE "InternalName", "BTCQuant\0"
+            VALUE "OriginalFilename", "BTCQuant.exe\0"
+            VALUE "ProductName", "BTCQuant\0"
+            VALUE "ProductVersion", "@PRODUCT_VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

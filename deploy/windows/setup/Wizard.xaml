@@ -61,6 +61,12 @@
       <Grid>
         <StackPanel x:Name="SetupPage">
           <StackPanel x:Name="CheckPage">
+            <TextBlock x:Name="NetworkNotice" Style="{StaticResource muted}" TextWrapping="Wrap" Margin="0,0,0,8"
+                       Text="安装会创建本地文件、Docker 容器和数据卷，并启动服务连接 OKX 获取公开行情。无需交易所密钥。"/>
+            <Expander x:Name="PrivacyDetails" Header="隐私、系统更改与卸载说明" Margin="0,0,0,12">
+              <TextBlock Style="{StaticResource muted}" TextWrapping="Wrap" Margin="18,6,4,0"
+                         Text="行情请求会向 OKX 暴露网络地址和订阅品种。可选组件从微软和 Ubuntu 下载，安装前会请求确认。策略和记录保存在本机，脚本可访问网络。连接账户或向交易所下单需要另行配置。若不同意联网，请取消安装。卸载前请先备份，在安装目录运行 .\env\btcq.ps1 down -Stack deploy。详见程序目录 PRIVACY.md。"/>
+            </Expander>
             <Border x:Name="Summary" Background="#F2F6F7" Padding="12,8" CornerRadius="7">
               <DockPanel>
                 <Button x:Name="Refresh" DockPanel.Dock="Right" Content="重新检测" Background="Transparent"

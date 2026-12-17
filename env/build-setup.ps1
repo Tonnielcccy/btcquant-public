@@ -34,8 +34,20 @@ try {
         } finally { $out.Dispose() }
     } finally { $inputFile.Dispose() }
     $hash = (Get-FileHash -LiteralPath 'desktop.tar.gz' -Algorithm SHA256).Hash
+    $cargo = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Cargo.toml') -Raw -Encoding UTF8
+    if ($cargo -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)') { throw '缺少 Cargo 版本号' }
+    $fileVersion = $Matches[1] + '.0'
+    $attributes = @"
+using System.Reflection;
+[assembly: AssemblyProduct("BTCQuant")]
+[assembly: AssemblyTitle("BTCQuant Setup")]
+[assembly: AssemblyCompany("BTCQuant contributors")]
+[assembly: AssemblyVersion("$fileVersion")]
+[assembly: AssemblyFileVersion("$fileVersion")]
+[assembly: AssemblyInformationalVersion("$version")]
+"@
     $constants = 'internal static class Payload { internal const string Version = "' + $version + '", Hash = "' + $hash + '"; }'
-    [IO.File]::WriteAllText((Join-Path $work 'Payload.cs'), $constants)
+    [IO.File]::WriteAllText((Join-Path $work 'Payload.cs'), ($attributes + [Environment]::NewLine + $constants))
     $references = @('System.dll','System.Core.dll','System.Web.Extensions.dll','System.Windows.Forms.dll','Microsoft.CSharp.dll','System.Xml.dll','System.Xaml.dll','System.Management.dll') |
         ForEach-Object { "/reference:$fx\$_" }
     $references += @('WindowsBase.dll','PresentationCore.dll','PresentationFramework.dll') |
@@ -45,6 +57,7 @@ try {
         "/win32manifest:$src\setup.manifest" "/resource:$src\Wizard.xaml,wizard" "/resource:$src\docker.sh,docker" `
         /resource:desktop.tar.gz,desktop /out:BTCQuant-Setup.exe Payload.cs @sources
     if ($LASTEXITCODE -ne 0) { throw '安装向导编译失败' }
+    & (Join-Path $PSScriptRoot 'verify-windows-artifact.ps1') -Path (Join-Path $work 'BTCQuant-Setup.exe') -Version $version
     $digest = (Get-FileHash -LiteralPath 'BTCQuant-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::Move((Join-Path $work 'BTCQuant-Setup.exe'), $exe)
     [IO.File]::WriteAllText("$exe.sha256", "$digest  BTCQuant-Setup.exe`n", (New-Object Text.UTF8Encoding($false)))

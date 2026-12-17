@@ -23,6 +23,16 @@ try {
         throw 'Incorrect setup hash'
     }
 
+    $verify = Join-Path $PSScriptRoot 'verify-windows-artifact.ps1'
+    & $verify -Path $setup -Version '0.1.0-test'
+    try {
+        & $verify -Path $setup -Version '0.1.0-other'
+        throw 'Mismatched product version accepted'
+    } catch { if ($_.Exception.Message -notmatch '元数据不符') { throw } }
+    try {
+        & $verify -Path $setup -Version '0.1.0-test' -RequireSignature
+        throw 'Unsigned program accepted for production'
+    } catch { if ($_.Exception.Message -notmatch '发布者验证失败') { throw } }
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($setup))
     $stream = $assembly.GetManifestResourceStream('desktop')
     $gzip = New-Object IO.Compression.GZipStream($stream, [IO.Compression.CompressionMode]::Decompress)
@@ -33,12 +43,12 @@ try {
     $type = $assembly.GetType('BTCQuant.Setup.Wizard',$true)
     $wizard = [Activator]::CreateInstance($type,$true)
     $window = $type.GetField('window','NonPublic,Instance').GetValue($wizard)
-    foreach ($name in 'Distro','PickApp','PickData','Port','Next','Proxy','Progress','Recheck','ApplyProxy','Shortcut') {
+    foreach ($name in 'Distro','PickApp','PickData','NetworkNotice','PrivacyDetails','Port','Next','Proxy','Progress','Recheck','ApplyProxy','Shortcut') {
         if (!$window.FindName($name)) { throw "Missing control $name" }
     }
     if ($window.FindName('Next').IsEnabled) { throw 'Installation allowed before preflight' }
     if ($window.FindName('Next').Content -cne '开始安装') { throw 'Unexpected step before installation' }
-    foreach ($name in 'Advanced','ChecksDetail','LogDetails','InstallDetails','ProxyDetails') {
+    foreach ($name in 'Advanced','PrivacyDetails','ChecksDetail','LogDetails','InstallDetails','ProxyDetails') {
         $section = $window.FindName($name)
         if (!$section -or $section.IsExpanded) { throw "Expected a collapsed $name section" }
     }

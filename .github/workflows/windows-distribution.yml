@@ -1,0 +1,191 @@
+name: Windows distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_signing:
+        description: "Request two manual SignPath approvals (release tag only)"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: release
+        env:
+          SIGN: ${{ inputs.request_signing }}
+          ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+        run: |
+          set -eu
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+          if [[ "$SIGN" == true ]]; then
+            [[ "$ENABLED" == true && "$GITHUB_REF" == "refs/tags/v$version" ]]
+          else
+            version="$version-preview-${GITHUB_SHA:0:8}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  backend:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build Linux images and verify the backend archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          test -z "$(git status --porcelain)"
+          export REPO="$PWD" OUT="$PWD/dist" BACKEND="$PWD/dist/backend"
+          export TAR="$OUT/BTCQuant-backend-$VERSION.tar"
+          export COMMIT="$GITHUB_SHA" COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          export COMMIT_DIRTY=false SERVER_ONLY=false SKIP_BUILD=false PLATFORM=linux/amd64
+          mkdir dist
+          docker pull postgres:17-alpine
+          bash env/release-backend.sh
+          (cd dist/backend && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c *.tar.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: backend
+          path: dist/*.tar*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  desktop:
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 65
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Compile desktop and check Windows resources
+        shell: pwsh
+        run: |
+          ./env/build-desktop.ps1 -Root $PWD.Path -Version $env:VERSION
+          ./env/verify-windows-artifact.ps1 -Path target/release/BTCQuant.exe -Version $env:VERSION
+      - id: desktop
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-unsigned
+          path: target/release/BTCQuant.exe
+          if-no-files-found: error
+          retention-days: 2
+      - name: Request desktop signature
+        if: inputs.request_signing
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: desktop
+          github-artifact-id: ${{ steps.desktop.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed
+      - if: inputs.request_signing
+        shell: pwsh
+        run: ./env/verify-windows-artifact.ps1 -Path signed/BTCQuant.exe -Version $env:VERSION -RequireSignature
+      - if: inputs.request_signing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-signed
+          path: signed/BTCQuant.exe
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    needs: [prepare, backend, desktop]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      SIGN: ${{ inputs.request_signing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: backend
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.request_signing && 'desktop-signed' || 'desktop-unsigned' }}
+          path: desktop
+      - name: Restore dependencies and assemble the same-run artifacts
+        shell: pwsh
+        run: |
+          $tar = "dist/BTCQuant-backend-$env:VERSION.tar"
+          if ((Get-FileHash $tar).Hash -ne ((Get-Content "$tar.sha256" -Raw) -split '\s+')[0]) { throw 'Backend archive mismatch' }
+          New-Item -ItemType Directory dist/backend | Out-Null
+          tar.exe -xf $tar -C dist/backend
+          if ($LASTEXITCODE) { throw 'Backend extraction failed' }
+          ./env/install-runtime.ps1 -PipIndex 'https://pypi.org/simple'
+          ./env/assemble-windows.ps1 -OutDir dist -Desktop desktop/BTCQuant.exe -Version $env:VERSION -RequireSignature:($env:SIGN -eq 'true')
+      - id: setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: setup-unsigned
+          path: dist/BTCQuant-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - name: Request installer signature
+        if: inputs.request_signing
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(env.VERSION) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed
+      - name: Verify installer and calculate final checksum
+        shell: pwsh
+        run: |
+          $exe = 'dist/BTCQuant-Setup.exe'
+          if ($env:SIGN -eq 'true') {
+            ./env/verify-windows-artifact.ps1 -Path signed/BTCQuant-Setup.exe -Version $env:VERSION -RequireSignature
+            Copy-Item signed/BTCQuant-Setup.exe -Destination $exe -Force
+          }
+          ./env/verify-windows-artifact.ps1 -Path $exe -Version $env:VERSION -RequireSignature:($env:SIGN -eq 'true')
+          $hash = (Get-FileHash $exe).Hash.ToLowerInvariant()
+          "$hash  BTCQuant-Setup.exe" | Set-Content "$exe.sha256" -Encoding utf8NoBOM
+          ./env/test-windows-payload.ps1 -Directory dist -Version $env:VERSION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ inputs.request_signing && 'signed' || 'unsigned-preview' }}-${{ github.sha }}
+          path: |
+            dist/BTCQuant-Setup.exe*
+            dist/BTCQuant-windows-*.tar*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2

@@ -51,6 +51,13 @@ jobs:
         run: cargo test --workspace --locked
       - name: Release compilation
         run: cargo build -p desktop -p market-svc --release --locked
+      - name: Check desktop version resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $manifest = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = ($manifest.packages | Where-Object name -eq 'desktop').version
+          ./env/verify-windows-artifact.ps1 -Path target/release/BTCQuant.exe -Version $version
 
   container:
     # 镜像能不能真的跑起来、迁移能不能在空库上完成、停机是不是优雅，
@@ -75,6 +82,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Entry point and compose syntax
         run: |
+          bash -n env/release-backend.sh
           bash -n deploy/btcq
           bash -n deploy/windows/setup/docker.sh
           # compose 没有 -e，变量必须走 env-file（这里顺带验证必填项齐全时能渲染）

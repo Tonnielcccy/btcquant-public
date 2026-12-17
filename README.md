@@ -1,5 +1,9 @@
 # BTCQuant
 
+[Code signing policy](CODE_SIGNING.md) · [隐私与卸载](PRIVACY.md) · [发行构建](docs/signing.md)
+
+当前 RC4 未签名。请从 [GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 获取校验文件并核对下载内容。启动后端会自动连接 OKX 获取公开行情。
+
 BTCQuant 是一个在 Windows 本地运行的量化研究桌面应用。你可以查看 OKX 现货和永续合约行情，在 Jupyter Notebook 里分析数据，用 Python 编写策略，再通过历史回测和实时模拟检查策略表现。
 
 [首次部署](#首次部署) · [跑通第一次回测](#跑通第一次回测) · [日常使用](#日常使用) · [数据与备份](#数据与备份) · [常见问题](#常见问题)

@@ -1,0 +1,12 @@
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="BTCQuant-Setup.exe" original-filename="BTCQuant-Setup.exe"
+             product-name="BTCQuant" product-version="${version}"
+             company-name="BTCQuant contributors">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

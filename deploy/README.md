@@ -1,5 +1,7 @@
 # BTCQuant 后端容器化部署
 
+[Code signing policy](https://github.com/Tonnielcccy/btcquant-public/blob/main/CODE_SIGNING.md) · [隐私、系统更改和卸载](https://github.com/Tonnielcccy/btcquant-public/blob/main/PRIVACY.md)
+
 一套 Linux 后端（`btcq-server` + PostgreSQL 17），同一份 Compose 配置在 WSL2 与原生 Ubuntu 上运行。
 Windows 桌面端、内置 Python、策略与回测仍在 Windows 上，只把后端服务放进容器。
 
