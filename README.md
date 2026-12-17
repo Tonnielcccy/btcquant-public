@@ -4,7 +4,7 @@
 
 **[下载 Windows x64 预发布版 v0.1.0-rc4](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc4)**　·　[安装步骤](#首次部署)　·　[第一次回测](#跑通第一次回测)　·　[Python SDK](docs/sdk-tutorial.md)　·　[常见问题](#常见问题)
 
-> **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请在运行前[校验安装向导](#使用安装向导)或[校验完整包](#2-校验并解压)。
+> **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请从本仓库的 [Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载。来源不明或系统报告威胁时，请停止安装。
 
 ![BTCQuant 图形复盘，BTC-USDT 分钟 K 线上的买卖标记、持仓区间和第 5 笔模拟成交](docs/screenshots/rc4/replay.png)
 
@@ -24,7 +24,7 @@
 
 **查看行情、研究、回测和[本地模拟](#启动本地模拟)都无需 OKX API 密钥。** 行情服务启动后会自动连接 OKX 获取公开行情。连接交易所账户是可选功能，选择实盘账户并确认运行或推送信号后会使用真实资金下单。
 
-[日常使用](#日常使用) · [数据与备份](#数据与备份) · [签名与校验](CODE_SIGNING.md) · [隐私与卸载](PRIVACY.md) · [发行构建](docs/signing.md)
+[日常使用](#日常使用) · [数据与备份](#数据与备份) · [下载与签名说明](CODE_SIGNING.md) · [隐私与卸载](PRIVACY.md) · [发行构建](docs/signing.md)
 
 ## 首次部署
 
@@ -32,13 +32,11 @@
 
 | 安装方式 | 需要的文件 |
 | --- | --- |
-| [使用安装向导](#使用安装向导) | `BTCQuant-Setup.exe` 和 `BTCQuant-Setup.exe.sha256` |
-| [手动安装 Windows 完整包](#手动安装-windows-完整包) | `BTCQuant-windows-<版本>.tar` 和 `BTCQuant-windows-<版本>.tar.sha256` |
+| [使用安装向导](#使用安装向导) | `BTCQuant-Setup.exe` |
+| [手动安装 Windows 完整包](#手动安装-windows-完整包) | `BTCQuant-windows-<版本>.tar` |
 | [从源码部署](#从源码部署) | Git 仓库或源码压缩包 |
 
-从 [GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载同一版本的程序和对应的 SHA-256 校验文件。`Source code` 是源码，`BTCQuant-backend-*.tar` 仅含后端，单独部署后端见[部署手册](deploy/README.md#3-首次安装)。
-
-SHA-256 用来核对文件内容是否与发布记录一致，无法证明发布者身份。校验失败、来源不明或系统明确报告威胁时请停止安装。无需导入证书，请保留 Windows 安全防护。
+在发布页的 **Assets** 中选择对应文件即可。安装向导已包含 Windows 完整包，两者任选其一。`Source code` 是源码。仅部署 Linux 后端时，下载 `BTCQuant-backend-<版本>.tar`，按[部署手册](deploy/README.md#手动安装-windows-包或-linux-后端包)操作。
 
 ### 安装前准备
 
@@ -53,22 +51,7 @@ SHA-256 用来核对文件内容是否与发布记录一致，无法证明发布
 
 ### 使用安装向导
 
-下载 `BTCQuant-Setup.exe` 和 `BTCQuant-Setup.exe.sha256`，放在同一目录，无需另下 tar。打开该目录，在资源管理器地址栏输入 `powershell` 并回车，粘贴下面的命令。
-
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-    $file = 'BTCQuant-Setup.exe'
-    $expected = (Get-Content -LiteralPath "$file.sha256" -Raw).Trim()
-    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    if ($expected -ne "$hash  $file") { throw '校验失败，请停止安装并重新下载这两个文件' }
-    "校验通过  $hash"
-}
-```
-
-确认显示“校验通过”后再开始安装。命令只读取文件，不会启动程序。
-
-1. 双击安装包。若有多个 WSL2 环境，选择要运行行情服务的发行版。**看到“运行环境已就绪”可直接跳到第 3 步。**
+1. 双击 `BTCQuant-Setup.exe`。向导会自动检查内嵌安装包。若有多个 WSL2 环境，选择要运行行情服务的发行版。**看到“运行环境已就绪”可直接跳到第 3 步。**
 2. 根据向导提示补齐缺少的组件，完成后点击“重新检测”。
    - 缺少 WebView2 时点“安装组件”。
    - 缺少 WSL2 时点“安装 Ubuntu”。若 Windows 要求重启，先重启。首次打开 Ubuntu 时设置 Linux 用户名和密码，再回到向导。
@@ -78,7 +61,7 @@ SHA-256 用来核对文件内容是否与发布记录一致，无法证明发布
 
 ### 手动安装 Windows 完整包
 
-这条路线使用包内的 `install.ps1`。如果 WebView2、WSL2、Docker 和 Compose 等依赖已就绪，直接从[校验并解压](#2-校验并解压)开始。
+这条路线使用包内的 `install.ps1`。如果 WebView2、WSL2、Docker 和 Compose 等依赖已就绪，直接从[解压完整包](#2-解压完整包)开始。
 
 #### 1. 准备 Windows 和 Ubuntu
 
@@ -103,17 +86,15 @@ python3 --version
 command -v curl sha256sum
 ```
 
-#### 2. 校验并解压
+#### 2. 解压完整包
 
-将 Windows 完整包和校验文件放在同一目录。在资源管理器中打开该目录，在地址栏输入 `powershell` 并回车。下面以 `0.1.0-rc4` 为例，其他版本请把 `$file` 改为发布页上的文件名。默认解压到用户主目录下的 `BTCQuant\app`，需要换盘时修改 `$base`。请在同一窗口依次执行，遇到错误先停下处理。
+下载 Windows 完整包后，在资源管理器中打开下载目录，在地址栏输入 `powershell` 并回车。下面以 `0.1.0-rc4` 为例，其他版本请把 `$file` 改为发布页上的文件名。默认解压到用户主目录下的 `BTCQuant\app`，需要换盘时修改 `$base`。请在同一窗口依次执行，遇到错误先停下处理。
 
 ```powershell
 . {
     $ErrorActionPreference = 'Stop'
     $file = 'BTCQuant-windows-0.1.0-rc4.tar'
-    $expected = (Get-Content -LiteralPath "$file.sha256" -Raw).Trim()
-    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
-    if ($expected -ne "$hash  $file") { throw '校验失败，请停止解压并重新下载这两个文件' }
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw '未找到完整包，请核对下载目录和文件名' }
     $base = Join-Path $HOME 'BTCQuant'
     if (Test-Path -LiteralPath $base) { throw '目标目录已存在，请换一个新的目录' }
     $app = Join-Path $base 'app'
@@ -373,8 +354,8 @@ plt.show()
 
 | 现象 | 排查方法 |
 | --- | --- |
-| Windows 显示“未知发布者”或 SmartScreen 警告 | 当前 Windows 版未签名。核对[下载地址与校验值](CODE_SIGNING.md)。如果设备要求受信任的签名，请遵循管理员的安全策略 |
-| PowerShell 提示禁止运行脚本 | 核实包来源和校验值后，个人电脑可在当前窗口执行 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` 并重试。[该设置只影响当前会话](https://learn.microsoft.com/zh-cn/powershell/module/microsoft.powershell.security/set-executionpolicy)。受管理的设备请遵循管理员要求 |
+| Windows 显示“未知发布者”或 SmartScreen 警告 | 当前 Windows 版未签名。请确认文件来自[本仓库的发布页](https://github.com/Tonnielcccy/btcquant-public/releases)，无需导入证书或关闭安全防护。如果设备要求受信任的签名，请遵循管理员的安全策略 |
+| PowerShell 提示禁止运行脚本 | 确认脚本来自可信的安装包后，个人电脑可在当前窗口执行 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned` 并重试。[该设置只影响当前会话](https://learn.microsoft.com/zh-cn/powershell/module/microsoft.powershell.security/set-executionpolicy)。受管理的设备请遵循管理员要求 |
 | 本地检查通过，行情不更新 | 发行版请在 Ubuntu 的 `stack.env` 设置 `BTCQ_CONTAINER_PROXY`，填写容器可达的 HTTP 代理，直连时留空。容器中的 `127.0.0.1` 指向容器自身。停止模拟任务后在安装目录执行 `.\env\btcq.ps1 restart`，再检查行情。源码版请检查 `infra/.env` 中的 `WS_PROXY` |
 | 源码版提示 `BTCQ_PG_CONTAINER 配置无效` | 检查同名环境变量和 `infra/.env` 中的容器名。若当前窗口运行过旧版启动脚本，请新开 PowerShell 窗口再试 |
 | 源码版在 WSL 中找不到 `cargo` | 确认 `BTCQ_WSL_USER` 对应的用户已安装 Rust。若刚通过 rustup 安装，执行 `source "$HOME/.cargo/env"` 后重试 |

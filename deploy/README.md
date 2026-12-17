@@ -1,6 +1,6 @@
 # BTCQuant 后端容器化部署
 
-[签名与下载校验](https://github.com/Tonnielcccy/btcquant-public/blob/main/CODE_SIGNING.md) · [隐私、系统更改和卸载](https://github.com/Tonnielcccy/btcquant-public/blob/main/PRIVACY.md)
+[下载与签名说明](https://github.com/Tonnielcccy/btcquant-public/blob/main/CODE_SIGNING.md) · [隐私、系统更改和卸载](https://github.com/Tonnielcccy/btcquant-public/blob/main/PRIVACY.md)
 
 一套 Linux 后端（`btcq-server` + PostgreSQL 17），同一份 Compose 配置在 WSL2 与原生 Ubuntu 上运行。
 Windows 桌面端、内置 Python、策略与回测仍在 Windows 上，只把后端服务放进容器。
@@ -40,7 +40,7 @@ Windows 额外需要：WSL2 发行版、WebView2（桌面程序用），以及�
 
 ### Windows 安装向导
 
-双击同版本的 `BTCQuant-Setup.exe`。程序自带压缩的 Windows 完整包，校验后自动解压并运行安装脚本。无需旁载 tar、安装 Windows 版 Python 或手动创建数据库。若需核对下载文件，使用 PowerShell 的 `Get-FileHash .\BTCQuant-Setup.exe` 与发布者提供的 `BTCQuant-Setup.exe.sha256` 比对。
+双击同版本的 `BTCQuant-Setup.exe`。程序自带压缩的 Windows 完整包，校验后自动解压并运行安装脚本。无需旁载 tar、安装 Windows 版 Python 或手动创建数据库。
 
 1. **检查运行环境**。向导自动检测环境。出现多个 WSL2 发行版时，选择用于运行行情服务的环境。点开“运行环境已就绪”可查看各项结果并重新检测。缺少组件时可分别安装 [WebView2](https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/) 和 [WSL2 + Ubuntu 24.04](https://learn.microsoft.com/zh-cn/windows/wsl/install)。按系统提示重启，然后打开 Ubuntu 完成普通用户和密码设置。回到向导点击“重新检测”。
 2. **配置依赖**。在全新 Ubuntu 24.04 中，向导可通过 apt 安装缺少的 `docker.io`、`docker-compose-v2`、Python 3 和 curl。此步骤需要联网及 systemd。向导在获得确认后才会用 root 配置依赖，必要时启用 Docker 服务并将界面所示账户加入 docker 组。该组拥有[相当于 root 的权限](https://docs.docker.com/engine/install/linux-postinstall/)，请核对账户。已使用 Docker Desktop、其他发行版或自定义引擎时，请先确认目标普通账户可以执行 `docker info` 和 `docker compose version`。
@@ -51,22 +51,21 @@ Windows 额外需要：WSL2 发行版、WebView2（桌面程序用），以及�
 
 ### 手动安装 Windows 包或 Linux 后端包
 
-先把对应的 `.tar` 和同名 `.tar.sha256` 放在一起。在 Linux 运行 `sha256sum -c 文件名.tar.sha256`，在 Windows 用下方 PowerShell 命令核对。校验通过后解压到新目录，保留旧安装和数据作为回退点。
+从 [GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载一个与部署方式对应的归档，解压到新目录。保留旧安装和数据作为回退点。
 
-```powershell
-$tar = '.\BTCQuant-windows-0.1.0-rc4.tar'  # 换成实际文件名
-if ((Get-FileHash -LiteralPath $tar).Hash -ne ((Get-Content -LiteralPath "$tar.sha256" -Raw) -split '\s+')[0]) {
-    throw '归档校验失败，请重新获取安装包'
-}
+- **Windows 完整包**　下载 `BTCQuant-windows-<版本>.tar`，按[手动安装步骤](https://github.com/Tonnielcccy/btcquant-public#2-解压完整包)解压并运行包内的 `install.ps1`。
+- **Linux 后端包**　下载 `BTCQuant-backend-<版本>.tar`。在下载目录运行以下命令，将示例版本号替换为实际版本号。
+
+```bash
+mkdir btcquant-backend && tar -xf BTCQuant-backend-0.1.0-rc4.tar -C btcquant-backend
 ```
 
 Linux 后端包解开后，`btcq`、`compose.yaml`、`images.tar`、`VERSION`、`manifest.json` 都在**同一个目录**里，
-命令直接在解包后的目录执行：
+进入解压目录后依次执行以下命令。
 
 ```bash
-# 1) 解包前先核对归档 SHA256，解包后核对内容再导入
-sha256sum -c SHA256SUMS
-docker load -i images.tar
+# 1) 使用包内清单检查文件，通过后导入镜像
+sha256sum -c SHA256SUMS && docker load -i images.tar
 
 # 2) 生成实例配置：随机数据库密码、账本目录、容器用户与目录属主对齐
 ./btcq init --project btcquant-prod --paper-dir "$HOME/.local/share/btcquant/data/paper" --api-port 8788
@@ -174,11 +173,11 @@ docker build --network=host -f infra/Dockerfile.server -t btcq-server:local .
 
 # 正式发布包：镜像 + compose + btcq + 清单 + 校验
 .\env\release.ps1                    # dist/backend/、dist/BTCQuant-backend-<版本>.tar
-.\env\release.ps1 -Windows           # 另出 Windows 桌面 tar 和 BTCQuant-Setup.exe，以及各自的校验文件
+.\env\release.ps1 -Windows           # 另出 Windows 完整包和 BTCQuant-Setup.exe，校验文件留在本地
 .\env\release.ps1 -Version 0.1.0-rc4 -SkipBuild -Windows -OutDir .\dist\repack  # 复用同版本后端镜像，重建桌面端和归档
 ```
 
-已有经过验证的桌面 tar 时，可以单独构建向导。将同版本的 `.tar.sha256` 放在归档旁边，在 Windows x64 上执行下方命令。构建脚本使用系统 .NET Framework 4.8 编译器和 WPF，已有输出会被保留。生成的 EXE 未自动签名，如需签名请在发布前完成并重新生成外部摘要。
+从本地构建产物单独生成向导时，请保留构建脚本生成的 `.tar.sha256`。归档和校验文件放在同一目录后，在 Windows x64 上执行下方命令。构建脚本使用系统 .NET Framework 4.8 编译器和 WPF，已有输出会被保留。生成的 EXE 未自动签名，如需签名请在发布前完成并重新生成外部摘要。
 
 ```powershell
 .\env\build-setup.ps1 -Archive .\dist\BTCQuant-windows-0.1.0-rc4.tar -OutDir .\dist\installer

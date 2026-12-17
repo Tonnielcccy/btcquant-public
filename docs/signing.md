@@ -1,6 +1,6 @@
 # Windows 发行与签名维护手册
 
-[签名与下载校验](../CODE_SIGNING.md) · [隐私与卸载](../PRIVACY.md)
+[下载与签名说明](../CODE_SIGNING.md) · [隐私与卸载](../PRIVACY.md)
 
 ## 当前发行流程
 
@@ -8,14 +8,14 @@ Windows 公开版按未签名方式发布。保留文件元数据和内容检查
 
 1. 在干净的公开仓库中核对版本、提交、标签和 CI 结果。按[源码部署说明](../README.md#从源码部署)准备构建环境。使用 `env/release.ps1 -Windows -Version <版本号> -OutDir <新目录>` 从该提交重新构建。版本号不含标签前缀 `v`。不要复用其他提交的镜像。
 2. 用 `env/test-windows-payload.ps1 -Directory <输出目录> -Version <版本号>` 验证安装向导、内嵌归档和独立 Windows 包。另核对后端 tar 与校验文件。用 `Get-AuthenticodeSignature` 检查输出目录的 `BTCQuant-Setup.exe` 和 `windows/BTCQuant.exe`，当前预期均为 `NotSigned`。若结果与发布说明不符，暂停发布。
-3. 在隔离环境验收安装、启动、行情、回测与恢复。发布安装向导、Windows 完整包、后端包和各自的 `.sha256` 文件。发布说明应注明未签名、源码提交和三个文件的 SHA-256。核对 GitHub 上六项附件的大小与摘要。
+3. 在隔离环境验收安装、启动、行情、回测与恢复。GitHub Releases 只上传 `BTCQuant-Setup.exe`、`BTCQuant-windows-<版本>.tar` 和 `BTCQuant-backend-<版本>.tar`。外部校验文件仅供构建和验收使用，不上传，也不在发布说明中列出摘要。注明实际签名状态和源码提交，发布前核对这三项附件的大小与摘要。
 4. 已发布的版本保持原样。如果需要更改二进制文件，使用新版本和新标签。
 
 ## GitHub Actions 未签名演练
 
 在 [Windows distribution](https://github.com/Tonnielcccy/btcquant-public/actions/workflows/windows-distribution.yml) 选择主分支，保持 `request_signing` 关闭。所有作业均运行在 GitHub 托管环境中。演练使用含提交短哈希的独立版本名，不会调用签名服务或更新 Releases。
 
-1. Ubuntu 作业编译后端镜像并导出带数据库的归档。Windows 作业编译桌面程序，检查 PE 资源。
+1. Ubuntu 作业编译后端镜像并导出带数据库的归档，校验后通过作业输出将摘要传给 Windows 打包作业。Windows 作业编译桌面程序，检查 PE 资源。
 2. 打包作业只读取同次运行的构建产物，核对提交、版本、归档和镜像摘要。按固定版本列表安装 Python 依赖，再生成 Windows 完整包和安装向导。
 3. 检查向导内嵌包与独立归档是否逐字节一致。构建产物只作短期留存。正式发布仍需人工验收。
 
@@ -36,7 +36,7 @@ Windows 公开版按未签名方式发布。保留文件元数据和内容检查
 
 - 第一次审批针对桌面程序。Windows 验证有效签名、时间戳及发布者后，才会将该文件放入 Windows 归档。
 - 第二次审批针对包含上述归档的安装向导。收到结果后重新验证签名、时间戳和内嵌内容，并计算最终 SHA-256。拒绝、超时或校验失败都会终止流程。
-- 发布时只使用该次运行的 `signed-<commit>` 包和 `backend` 包。不要选取中间的未签名文件。安装到干净环境，核对版本、桌面启动、行情、回测与恢复。人工上传六项附件，在下载页给出签名政策及实际签名状态，核对 GitHub 端摘要后再发布。
+- 发布时只使用该次运行的 `signed-<commit>` 包和 `backend` 包。不要选取中间的未签名文件。安装到干净环境，核对版本、桌面启动、行情、回测与恢复。仍只上传上文列出的三个安装包，在下载页注明实际签名状态，核对 GitHub 端摘要后再发布。
 
 ### 未来签名版的核验
 
