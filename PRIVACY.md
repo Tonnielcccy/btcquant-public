@@ -13,7 +13,7 @@ BTCQuant is a local Windows research and trading application. It connects automa
 
 安装向导会在指定位置写入程序和数据，按选择创建桌面快捷方式，在选定的 WSL 发行版中创建实例配置、容器、网络和数据库卷，启动本机服务并绑定所选本地端口。自动安装系统依赖前会请求确认。将用户加入 Docker 组会授予相当于该 Linux 系统 root 的权限。无需额外系统更改时可跳过对应配置。
 
-仓库与应用不要求上传个人策略或账户数据。若主动提交问题报告，请先移除凭据、网络配置、个人路径和交易记录。签名服务仅用于构建阶段，参见[签名政策](https://github.com/Tonnielcccy/btcquant-public/blob/main/CODE_SIGNING.md)和 [SignPath 隐私政策](https://signpath.io/privacy-policy)。
+仓库与应用不要求上传个人策略或账户数据。若主动提交问题报告，请先移除凭据、网络配置、个人路径和交易记录。当前 Windows 版未签名。安装和运行 BTCQuant 无需联系代码签名服务，参见[签名与下载校验](https://github.com/Tonnielcccy/btcquant-public/blob/main/CODE_SIGNING.md)。
 
 ## 停止服务和卸载
 

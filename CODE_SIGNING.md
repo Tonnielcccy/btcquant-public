@@ -1,10 +1,18 @@
-# Code signing policy
+# 签名与下载校验 · Code signing policy
 
-BTCQuant is an independently maintained Windows application. This policy covers [the public source repository](https://github.com/Tonnielcccy/btcquant-public) and [GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases).
+**BTCQuant 的 Windows 安装向导和桌面程序目前均未签名。** 我们不提供自签名证书，也不要求用户将证书加入 Windows 信任存储。此政策只涉及项目自己的 `BTCQuant-Setup.exe` 和 `BTCQuant.exe`。安装向导仍会验证从微软下载的 WebView2 安装程序的签名。
 
-**Status** — The project is preparing to use the SignPath Foundation program. No approval or certificate is claimed. RC4 is unsigned. The attribution below applies only to future releases explicitly marked as signed and verifiable in Windows.
+## 如何核对下载
 
-> Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+1. 从 [BTCQuant 的 GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载同一版本的安装包和同名 `.sha256` 文件。请保留原文件名。
+2. 按 README 的[安装向导校验步骤](https://github.com/Tonnielcccy/btcquant-public#使用安装向导)或[完整包校验步骤](https://github.com/Tonnielcccy/btcquant-public#2-校验并解压)核对 SHA-256。也可以把计算结果与对应版本发布说明中的摘要逐位比较。
+3. 如果校验不符、下载来源不明或 Windows 检测到威胁，请停止安装。不要为此导入根证书或关闭安全防护。
+
+SHA-256 用于比对文件内容。同一来源的文件和摘要若同时被替换，校验仍可能通过。当前版本没有可供 Windows 验证的发布者签名，系统可能显示“未知发布者”或 SmartScreen 警告。参见[微软对 SmartScreen 和自签名证书的说明](https://learn.microsoft.com/zh-cn/windows/apps/package-and-deploy/smartscreen-reputation)。
+
+## Current release policy
+
+The Windows installer and desktop executable are unsigned. No certificate installation is required. Download packages and matching SHA-256 files from [GitHub Releases](https://github.com/Tonnielcccy/btcquant-public/releases). A matching digest establishes file integrity relative to the published value. It does not authenticate the publisher. Follow your device's security policies.
 
 ## People and approvals
 
@@ -12,22 +20,10 @@ BTCQuant is an independently maintained Windows application. This policy covers 
 | --- | --- | --- |
 | Author / committer | [Tonnielcccy](https://github.com/Tonnielcccy) | Maintain the public source, dependencies and build scripts |
 | Reviewer | [Tonnielcccy](https://github.com/Tonnielcccy) | Review all outside contributions before merging, including changes to build and signing inputs |
-| Signing approver | [Tonnielcccy](https://github.com/Tonnielcccy) | Verify the tag, commit, build log, tests and file metadata, then approve each signing request manually |
+| Release approver | [Tonnielcccy](https://github.com/Tonnielcccy) | Verify the tag, commit, build log, tests and file metadata, then approve each release manually |
 
-One maintainer holds all three roles. Every person with repository or signing access must use MFA. Production signing must remain disabled until GitHub and SignPath MFA, authorization, origin verification and manual approvals have been configured. Signing credentials must never be committed. An automated submitter cannot approve its own requests.
+One maintainer holds all three roles. Repository access requires MFA under this policy. The maintainer checks the release commit, tests and SHA-256 values before publishing. Releases must disclose the actual signing status. The default Windows workflow uses `request_signing=false` and submits no signing requests.
 
-## Build and verification
+Report unexpected files or mismatched digests through [GitHub security reporting](https://github.com/Tonnielcccy/btcquant-public/security/advisories/new) when available, or contact the maintainer through their [GitHub profile](https://github.com/Tonnielcccy). Include the version, filename and digest. Never include credentials or trading data.
 
-- Only [GitHub-hosted builds of this repository](https://github.com/Tonnielcccy/btcquant-public/actions/workflows/windows-distribution.yml) may submit the project's own `BTCQuant.exe` and `BTCQuant-Setup.exe`. Both must identify the product as `BTCQuant` with the same release version. A signed desktop must be verified before it is bundled. A signed installer must be verified before publishing its checksum.
-- Do not submit third-party executables, the Python runtime, Docker images, user strategies, locally supplied binaries or pull-request artifacts. See the [third-party notices](https://github.com/Tonnielcccy/btcquant-public/blob/main/THIRD_PARTY.md).
-- Only an explicit signing request for a matching release tag can use the production path. Each request requires review in SignPath. Failure or refusal blocks the signed release. The workflow cannot publish a GitHub Release.
-- For a signed release, verify both files in **Properties → Digital Signatures**. Require a valid timestamped Authenticode signature and the expected publisher **SignPath Foundation**. Compare the downloaded file with the release SHA-256 value. A checksum alone does not establish publisher identity.
-- Report unexpected binaries or signature discrepancies privately through [GitHub security reporting](https://github.com/Tonnielcccy/btcquant-public/security/advisories/new) when available, or contact the maintainer through their [GitHub profile](https://github.com/Tonnielcccy). Include the version and digest. Never include keys, credentials or trading data. The maintainer will pause affected releases, investigate and cooperate with SignPath on remediation.
-
-## Privacy policy
-
-[Data flows, third-party privacy policies, system changes and uninstallation](https://github.com/Tonnielcccy/btcquant-public/blob/main/PRIVACY.md) are documented separately. Starting the market service automatically contacts OKX. Local data, imported code and optional exchange accounts need different protections.
-
-## 中文说明
-
-RC4 未签名。后续签名版本以发布说明和 Windows 实际签名验证结果为准。项目由 [Tonnielcccy](https://github.com/Tonnielcccy) 独立维护、审核外部贡献并人工审批签名。签名仅限本仓库从源码构建的桌面程序与安装向导。申请流程、配置和验证步骤见[维护手册](https://github.com/Tonnielcccy/btcquant-public/blob/main/docs/signing.md)。
+[隐私与卸载 · Privacy policy](https://github.com/Tonnielcccy/btcquant-public/blob/main/PRIVACY.md) · [发行与验证手册](https://github.com/Tonnielcccy/btcquant-public/blob/main/docs/signing.md) · [第三方许可](https://github.com/Tonnielcccy/btcquant-public/blob/main/THIRD_PARTY.md)
