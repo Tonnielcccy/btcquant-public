@@ -1,22 +1,30 @@
 # BTCQuant
 
-BTCQuant 是一个在 Windows 本地运行的量化研究桌面应用。你可以查看 OKX 现货和永续合约行情，在 Jupyter Notebook 里分析数据，用 Python 编写策略，再通过历史回测和实时模拟检查策略表现。
+在 Windows 上查看 OKX 现货和永续合约行情，用 Python 编写策略，再回到 K 线上逐笔核对模拟成交。行情、Jupyter 笔记本和回测报告都保存在本机。
 
-[下载 v0.1.0-rc4](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc4) · [签名与校验](CODE_SIGNING.md) · [隐私与卸载](PRIVACY.md) · [发行构建](docs/signing.md)
+**[下载 Windows x64 预发布版 v0.1.0-rc4](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc4)**　·　[安装步骤](#首次部署)　·　[第一次回测](#跑通第一次回测)　·　[Python SDK](docs/sdk-tutorial.md)　·　[常见问题](#常见问题)
 
-> **Windows 预发布版未签名。** 安装向导和桌面程序都没有 Authenticode 签名。Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请从本仓库下载并在运行前[校验安装向导](#使用安装向导)或[校验完整包](#2-校验并解压)。
+> **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请在运行前[校验安装向导](#使用安装向导)或[校验完整包](#2-校验并解压)。
 
-[首次部署](#首次部署) · [跑通第一次回测](#跑通第一次回测) · [日常使用](#日常使用) · [数据与备份](#数据与备份) · [常见问题](#常见问题)
+![BTCQuant 图形复盘，BTC-USDT 分钟 K 线上的买卖标记、持仓区间和第 5 笔模拟成交](docs/screenshots/rc4/replay.png)
 
-| 页面 | 可以做什么 |
+**图形复盘**　上图选中了第 5 笔模拟成交。点击 `B`（买入）或 `S`（卖出），可在图表下方核对成交时间、价格和手续费。[查看复盘操作](docs/backtest-review.md)
+
+## 界面预览
+
+以下是 RC4 的实际运行截图。点击图片可查看原图。
+
+| [行情](#查看行情和增加回测品种) · 切换品种、周期和技术指标 | [研究](#在-notebook-中检查数据) · 用分钟行情绘制双均线 |
 | --- | --- |
-| 行情 | 搜索品种，切换 K 线周期，添加均线、布林带、MACD 和成交量等指标 |
-| 研究 | 在内置 Notebook 中查询行情、绘图、扫描策略参数 |
-| 回测 | 在编辑器里运行策略，查看收益、回撤、手续费和逐笔成交，在 K 线上复盘买卖点 |
-| 模拟 | 用实时行情和虚拟资金运行策略，跟踪订单、持仓和账户权益 |
-| 设置 | 调整显示时区、主题、研究目录和策略目录 |
+| [![BTC/USDT 永续合约的分钟 K 线、成交量和行情同步状态](docs/screenshots/rc4/market.png)](docs/screenshots/rc4/market.png) | [![内置 Jupyter Notebook 绘制 BTC 现货收盘价与 5、20 分钟均线](docs/screenshots/rc4/notebook.png)](docs/screenshots/rc4/notebook.png) |
+| **[策略编辑](#跑通第一次回测)** · 对照 Python 源码与运行输出 | **[收益概览](docs/backtest-results.md)** · 对比策略、基准和回撤 |
+| [![策略工作区左侧显示双均线策略代码，右侧显示本次回测输出](docs/screenshots/rc4/editor.png)](docs/screenshots/rc4/editor.png) | [![双均线测试的收益概览、基准曲线和回撤曲线](docs/screenshots/rc4/overview.png)](docs/screenshots/rc4/overview.png) |
 
-行情服务启动后会自动连接 OKX 获取公开行情。**查看行情、研究、历史回测和本地模拟都不需要 OKX API 密钥。** 连接 OKX 账户是可选功能。选择实盘账户并确认运行或推送信号后，会使用真实资金下单。
+行情图展示 BTC 永续合约。研究、策略编辑、收益概览和图形复盘使用同一次 **BTC 现货**回测。随附的[双均线测试策略](python/strategies/ma_cross.py)在这 240 根分钟线上产生了 17 笔模拟成交。四小时样本仅用于验证流程，年化指标不适合用于评价策略。
+
+**查看行情、研究、回测和[本地模拟](#启动本地模拟)都无需 OKX API 密钥。** 行情服务启动后会自动连接 OKX 获取公开行情。连接交易所账户是可选功能，选择实盘账户并确认运行或推送信号后会使用真实资金下单。
+
+[日常使用](#日常使用) · [数据与备份](#数据与备份) · [签名与校验](CODE_SIGNING.md) · [隐私与卸载](PRIVACY.md) · [发行构建](docs/signing.md)
 
 ## 首次部署
 
@@ -295,6 +303,45 @@ HttpDataClient().coverage("BTC-USDT")
 ```
 
 返回结果中，`first_ts` 和 `last_ts` 是首尾分钟线的 Unix 时间戳（秒），`missing` 是缺失根数，`gaps` 列出已登记的缺口。更多示例见 [Python SDK 教程](docs/sdk-tutorial.md)。
+
+<details>
+<summary>在 Notebook 中复现截图里的双均线图</summary>
+
+先按[第一次回测](#跑通第一次回测)运行一次示例，在默认研究目录中新建笔记本。下面的代码读取最近写入的回测行情快照，无需重新下载。若修改过目录，请将 `root` 指向实际的回测目录。不同时间运行，图形会随行情变化。
+
+```python
+import gzip
+import json
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import pandas as pd
+
+root = Path("../backtests")
+snapshot = max(root.glob("*/market.json.gz"), key=lambda p: p.stat().st_mtime, default=None)
+if snapshot is None:
+    raise FileNotFoundError("未找到回测快照，请先完成一次回测并检查目录")
+
+with gzip.open(snapshot, "rt", encoding="utf-8") as f:
+    market = json.load(f)
+bars = pd.DataFrame(market["bars"])
+time = pd.to_datetime(bars["ts"], unit="s", utc=True)
+bars.index = time.dt.tz_convert("Asia/Shanghai").dt.strftime("%H:%M")
+
+close = bars["close"].astype(float)
+curves = pd.DataFrame({
+    market["inst"]: close,
+    "MA5": close.rolling(5).mean(),
+    "MA20": close.rolling(20).mean(),
+})
+ax = curves.plot(figsize=(11, 2.55), color=["#198A82", "#EA9336", "#4168CD"], lw=1.6, grid=True)
+ax.set(xlabel="Time (UTC+8)", ylabel="USDT")
+plt.show()
+```
+
+`MA5` 和 `MA20` 分别使用最近 5 根和 20 根 K 线的收盘价。图中显示的是价格和均线，模拟买卖点请在「回测结果 → 图形复盘」中查看。
+
+</details>
 
 ### 启动本地模拟
 
