@@ -1,0 +1,111 @@
+# BTCQuant 发行版 Compose（server + postgres）
+#
+# 由 deploy/btcq 驱动，不直接手敲 docker compose：
+#   deploy/btcq init && deploy/btcq start
+#
+# 约定：
+#   * 项目名、卷名、网络名都是项目级，互不覆盖；容器不带全局固定名。
+#   * 只向宿主机回环发布 API 端口；数据库默认不发布。
+#   * PostgreSQL 数据在命名卷里（ext4），只有账本目录是绑定挂载。
+#   * 主机侧变量全部来自 --env-file（默认 ~/.config/btcquant/stack.env）。
+
+name: ${BTCQ_PROJECT:-btcquant-prod}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: ${BTCQ_PG_IMAGE:-postgres:17-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?缺少 POSTGRES_DB，请先运行 deploy/btcq init}
+      POSTGRES_USER: ${POSTGRES_USER:?缺少 POSTGRES_USER，请先运行 deploy/btcq init}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?缺少 POSTGRES_PASSWORD，请先运行 deploy/btcq init}
+      POSTGRES_INITDB_ARGS: "--data-checksums --encoding=UTF8"
+      TZ: UTC
+      PGTZ: UTC
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+      - -c
+      - log_timezone=UTC
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=50
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -q"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+  server:
+    image: ${BTCQ_SERVER_IMAGE:-btcq-server:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?缺少 DATABASE_URL，请先运行 deploy/btcq init}
+      API_BIND: 0.0.0.0:8788
+      BTCQ_DATA_DIR: /data
+      BTCQ_INSTANCE_ID: ${BTCQ_INSTANCE_ID:?缺少 BTCQ_INSTANCE_ID，请先运行 deploy/btcq init}
+      INSTRUMENTS: ${INSTRUMENTS:-BTC-USDT,BTC-USDT-SWAP}
+      BACKFILL_DAYS: ${BACKFILL_DAYS:-1}
+      FUNDING_DAYS: ${FUNDING_DAYS:-90}
+      SUBSCRIBE_BBO: ${SUBSCRIBE_BBO:-false}
+      OKX_REST_BASE: ${OKX_REST_BASE:-https://openapi.okx.com}
+      OKX_WS_PUBLIC: ${OKX_WS_PUBLIC:-wss://ws.okx.com/ws/v5/public}
+      OKX_WS_BUSINESS: ${OKX_WS_BUSINESS:-wss://ws.okx.com/ws/v5/business}
+      # 容器内必须是"容器可达"的代理地址；宿主机 127.0.0.1 在这里指向容器自己。
+      WS_PROXY: ${BTCQ_CONTAINER_PROXY:-}
+      # WebSocket 使用 WS_PROXY，reqwest 的产品目录、回补和校时使用 HTTPS_PROXY。
+      HTTPS_PROXY: ${BTCQ_CONTAINER_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1,postgres
+      RUST_LOG: ${RUST_LOG:-btcq_server=info,server_core=info,sqlx=warn}
+      TZ: UTC
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 与账本目录属主对齐，非 root 运行也能写入 /mnt/d 下的 9p 目录
+    user: "${BTCQ_UID:-10001}:${BTCQ_GID:-10001}"
+    ports:
+      - "127.0.0.1:${BTCQ_API_PORT:-8788}:8788"
+    volumes:
+      - ${BTCQ_PAPER_DIR:?缺少 BTCQ_PAPER_DIR，请先运行 deploy/btcq init}:/data/paper
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8788/api/health | grep -q '\"db\":true'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    # 行情排空最长 45s，模拟账本收尾 10s，再留余量
+    stop_grace_period: 90s
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+volumes:
+  pgdata:

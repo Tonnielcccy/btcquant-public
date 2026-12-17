@@ -1,0 +1,845 @@
+#!/usr/bin/env bash
+# BTCQuant 后端统一入口（原生 Linux 直接调用；Windows 由 env/btcq.ps1 -Stack deploy 间接调用）
+#
+#   btcq init            生成实例配置（随机数据库密码）、准备账本目录
+#   btcq start           启动 postgres + server 并等到健康
+#   btcq db-up           只启动 postgres（迁移旧数据时先有库、再灌 dump）
+#   btcq status          看容器状态与 API 健康
+#   btcq doctor          逐项核验运行条件，输出可执行的诊断
+#   btcq stop [server]   停服务（默认只停 server，数据库保留）
+#   btcq stop all        停整个栈（保留卷）
+#   btcq restart [all]   重启
+#   btcq logs [service]  跟日志
+#   btcq psql            进 psql
+#   btcq backup [--out DIR] [--with-files]    逻辑备份（pg_dump -Fc + 校验 + 校验和 + 清单）
+#   btcq backup --verify [--out DIR]          校验最近一次备份（摘要、账本归档、清单）
+#   btcq restore --file F --database NEW_DB   恢复到新库（先验摘要；无摘要需 --allow-unverified）
+#   btcq restore --file F --database DB --replace-empty   迁移用：仅当目标库没有任何业务表
+#   btcq config [--kv]   打印本实例的安全配置（不含密码）
+#   btcq version         版本（发行包里读 VERSION，源码里为 dev）
+#
+# 约定：
+#   * 配置只从 stack.env 按白名单解析，不 source，不执行任何配置内容。
+#   * 只管理本项目（BTCQ_PROJECT）的容器，不关 WSL、不碰其他项目。
+#   * 不会删除数据卷：down 只删容器与网络，清数据必须手工 docker volume rm。
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${BTCQ_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/btcquant}"
+CONFIG="$CONFIG_DIR/stack.env"
+STATE_DIR="$CONFIG_DIR/state"
+BACKUP_DIR="${BTCQ_BACKUP_DIR:-$HOME/btcquant-backups}"
+VERSION_FILE="$SCRIPT_DIR/VERSION"
+if [ ! -f "$VERSION_FILE" ] && [ -f "$SCRIPT_DIR/../VERSION" ]; then
+    VERSION_FILE="$SCRIPT_DIR/../VERSION"
+fi
+RELEASE_DIR=""
+for dir in "$SCRIPT_DIR" "$SCRIPT_DIR/.."; do
+    if [ -f "$dir/manifest.json" ] || [ -f "$dir/images.tar" ] || [ -f "$dir/VERSION" ]; then
+        RELEASE_DIR="$dir"
+        break
+    fi
+done
+
+# 配置白名单：只有这里列出的键会进入环境。
+ALLOWED_KEYS=" BTCQ_PROJECT BTCQ_INSTANCE_ID BTCQ_API_COMPAT BTCQ_SERVER_IMAGE BTCQ_PG_IMAGE BTCQ_DEV_IMAGE \
+POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD DATABASE_URL \
+BTCQ_API_PORT BTCQ_PG_PORT BTCQ_PAPER_DIR BTCQ_UID BTCQ_GID \
+INSTRUMENTS BACKFILL_DAYS FUNDING_DAYS SUBSCRIBE_BBO OKX_REST_BASE OKX_WS_PUBLIC OKX_WS_BUSINESS \
+BTCQ_CONTAINER_PROXY BTCQ_HOST_PROXY RUST_LOG LOG_LEVEL \
+BUILD_HTTP_PROXY BUILD_HTTPS_PROXY BUILD_NO_PROXY "
+
+say() { printf '  %s\n' "$*"; }
+ok() { printf '\033[32m  OK  %s\033[0m\n' "$*"; }
+bad() { printf '\033[33m  --  %s\033[0m\n' "$*"; }
+die() { printf '\033[31m错误: %s\033[0m\n' "$*" >&2; exit 1; }
+warn() { printf '\033[33m警告: %s\033[0m\n' "$*" >&2; }
+
+usage() {
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+random_hex() {
+    local bytes="${1:-24}"
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$bytes"
+    else
+        od -An -tx1 -N "$bytes" /dev/urandom | tr -d ' \n'
+    fi
+}
+
+# 只把数据库拉起来（不启动后端）：迁移旧数据时要先有库、再把 dump 灌进去，
+# 顺序反了就会先跑迁移、后恢复，schema 记录和实际数据对不上。
+cmd_db_up() {
+    check_release
+    compose up -d --pull never postgres
+    local timeout="${BTCQ_START_TIMEOUT:-120}" started=$SECONDS
+    while [ $((SECONDS - started)) -lt "$timeout" ]; do
+        if compose ps --format '{{.Service}} {{.Health}}' 2>/dev/null | grep -q '^postgres healthy'; then
+            ok "数据库已就绪（${POSTGRES_USER}@postgres:5432/${POSTGRES_DB}）"
+            return 0
+        fi
+        sleep 2
+    done
+    compose logs --tail=40 postgres || true
+    die "数据库 ${timeout} 秒内未就绪"
+}
+
+# 发行包里 `/btcq` 与 VERSION 同级：默认镜像必须跟着包内版本走，
+# 否则新机器上只导入了 btcq-server:<版本> 却去找 btcq-server:local，首启必然失败。
+default_server_image() {
+    local version=""
+    if [ -f "$SCRIPT_DIR/VERSION" ]; then
+        version="$(tr -d '[:space:]' <"$SCRIPT_DIR/VERSION" 2>/dev/null || true)"
+    elif [ -f "$SCRIPT_DIR/../VERSION" ]; then
+        version="$(tr -d '[:space:]' <"$SCRIPT_DIR/../VERSION" 2>/dev/null || true)"
+    fi
+    case "$version" in
+    '' | *[!A-Za-z0-9._-]*) printf '%s' "btcq-server:local" ;;
+    *) printf 'btcq-server:%s' "$version" ;;
+    esac
+}
+
+check_release() {
+    [ -n "$RELEASE_DIR" ] || return 0
+    python3 "$SCRIPT_DIR/bundle.py" images "$RELEASE_DIR"
+}
+
+# ---------------------------------------------------------------- 配置
+
+load_config() {
+    [ -f "$CONFIG" ] || die "未找到实例配置 $CONFIG，先运行 deploy/btcq init"
+    command -v python3 >/dev/null || die "需要 Python 3.9 或更高版本"
+    local perms
+    perms="$(stat -c '%a' "$CONFIG" 2>/dev/null || echo '')"
+    if [ -n "$perms" ] && [ "$perms" != "600" ]; then
+        warn "$CONFIG 权限是 $perms，应为 600（含数据库密码）"
+    fi
+    local line key value
+    unset DATABASE_URL
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        case "$line" in '' | '#'*) continue ;; esac
+        case "$line" in *=*) ;; *) die "配置文件有无法解析的行，请检查格式" ;; esac
+        key="$(trim "${line%%=*}")"
+        value="$(trim "${line#*=}")"
+        case "$key" in
+        '' | *[!A-Z0-9_]* | [0-9]*) die "配置键无效：$key" ;;
+        esac
+        case " $ALLOWED_KEYS " in
+        *" $key "*) export "$key=$value" ;;
+        *) warn "忽略未在白名单内的配置键 $key" ;;
+        esac
+    done <"$CONFIG"
+
+    : "${BTCQ_PROJECT:?配置缺少 BTCQ_PROJECT}"
+    : "${POSTGRES_PASSWORD:?配置缺少 POSTGRES_PASSWORD}"
+    : "${BTCQ_PAPER_DIR:?配置缺少 BTCQ_PAPER_DIR}"
+    : "${BTCQ_INSTANCE_ID:?配置缺少 BTCQ_INSTANCE_ID}"
+    : "${BTCQ_API_PORT:=8788}"
+    : "${BTCQ_SERVER_IMAGE:=$(default_server_image)}"
+    : "${BTCQ_PG_IMAGE:=postgres:17-alpine}"
+    : "${BTCQ_DEV_IMAGE:=btcq-server:dev}"
+    : "${POSTGRES_DB:=btcquant}"
+    : "${POSTGRES_USER:=btcquant}"
+    # RC1 写入的旧 URL 只在与实例设置一致时接受，绝不默默连接另一套库。
+    export POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD
+    local expected
+    expected="$(python3 -c 'import os, urllib.parse as u
+q=lambda k:u.quote(os.environ["POSTGRES_"+k],safe="")
+print("postgres://%s:%s@postgres:5432/%s?sslmode=disable"%(q("USER"),q("PASSWORD"),q("DB")))')"
+    if [ -n "${DATABASE_URL:-}" ] && [ "$DATABASE_URL" != "$expected" ]; then
+        die 'DATABASE_URL 与 POSTGRES_* 不一致。请核对目标库，删除重复的 DATABASE_URL 后再运行。'
+    fi
+    DATABASE_URL="$expected"
+    export BTCQ_API_COMPAT="${BTCQ_API_COMPAT:-2}"
+    if ! [[ "$BTCQ_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        die "BTCQ_PROJECT 只能用小写字母、数字、下划线和连字符"
+    fi
+    if ! [[ "$BTCQ_API_PORT" =~ ^[0-9]+$ ]] || [ "$BTCQ_API_PORT" -lt 1 ] || [ "$BTCQ_API_PORT" -gt 65535 ]; then
+        die "BTCQ_API_PORT 无效：$BTCQ_API_PORT"
+    fi
+    export DATABASE_URL BTCQ_API_PORT BTCQ_SERVER_IMAGE BTCQ_PG_IMAGE POSTGRES_DB POSTGRES_USER POSTGRES_PASSWORD
+}
+
+compose() {
+    local files=(-f "$SCRIPT_DIR/compose.yaml")
+    [ "${BTCQ_DEV_MODE:-0}" = "1" ] && files+=(-f "$SCRIPT_DIR/compose.dev.yaml")
+    docker compose --project-name "$BTCQ_PROJECT" --env-file "$CONFIG" "${files[@]}" "$@"
+}
+
+port_in_use() {
+    local port="$1"
+    # 探测整个放进子 shell：连接成功返回 0。不要在父 shell 里 exec 关 fd——
+    # 那是个不存在的 fd，重定向错误会让非交互 bash 直接退出，连报错都不留。
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1
+}
+
+own_port_holder() {
+    docker ps --filter "publish=$BTCQ_API_PORT" --format '{{.Names}}' 2>/dev/null |
+        grep -Eq "^${BTCQ_PROJECT}-server-[0-9]+$" || return 1
+}
+
+describe_port_holder() {
+    # 能说出占用者才有用：先看是不是 docker 发布的端口，再退回 ss 看进程名。
+    local port="$1" names process
+    names="$(docker ps --filter "publish=$port" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')"
+    if [ -n "$names" ]; then
+        printf '%s' "$names"
+        return 0
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        # ss 的 process 字段形如 users:(("python3",pid=123,fd=3))，取引号里的名字
+        process="$(ss -ltnpH "sport = :$port" 2>/dev/null |
+            grep -oE '"[^"]+"' | tr -d '"' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+        if [ -n "$process" ]; then
+            printf '%s' "$process"
+            return 0
+        fi
+    fi
+    printf '未知进程（有权限时可用 ss -ltnp 查看）'
+}
+
+api_health() {
+    # --noproxy：本机探活不该经过用户配置的 http_proxy，否则会拿回代理的 502
+    curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${BTCQ_API_PORT}/api/health" 2>/dev/null
+}
+
+# 从 /api/health 里取出身份三元组，便于在报错里说清"端口上到底是谁"。
+service_identity() {
+    local json="$1" name api instance
+    name="$(printf '%s' "$json" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')"
+    api="$(printf '%s' "$json" | sed -n 's/.*"api":\([0-9][0-9]*\).*/\1/p')"
+    instance="$(printf '%s' "$json" | sed -n 's/.*"instance":"\([^"]*\)".*/\1/p')"
+    printf '%s api=%s instance=%s' "${name:-未知}" "${api:-?}" "${instance:-?}"
+}
+
+# 0 = 与配置一致；1 = 是 btcq-server 但不是本实例；2 = 根本不是这个服务
+match_service_identity() {
+    local json="$1" name api instance
+    name="$(printf '%s' "$json" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')"
+    api="$(printf '%s' "$json" | sed -n 's/.*"api":\([0-9][0-9]*\).*/\1/p')"
+    instance="$(printf '%s' "$json" | sed -n 's/.*"instance":"\([^"]*\)".*/\1/p')"
+    [ "$name" = "btcq-server" ] || return 2
+    [ -n "$instance" ] || return 2
+    [ "$instance" = "${BTCQ_INSTANCE_ID:-}" ] || return 1
+    # 接口兼容号也要一致：版本回退时服务还能应答，但语义可能已经不同
+    if [ -n "${BTCQ_API_COMPAT:-}" ] && [ "$api" != "${BTCQ_API_COMPAT}" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------- init
+
+cmd_init() {
+    local project="btcquant-prod" paper_dir="" api_port="8788" force="0" image=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --project) project="${2:?}"; shift 2 ;;
+        --paper-dir) paper_dir="${2:?}"; shift 2 ;;
+        --api-port) api_port="${2:?}"; shift 2 ;;
+        --image) image="${2:?}"; shift 2 ;;
+        --force) force="1"; shift ;;
+        *) die "init 未知参数 $1" ;;
+        esac
+    done
+    if [ -f "$CONFIG" ] && [ "$force" != "1" ]; then
+        say "实例配置已存在：$CONFIG"
+        say "要重新生成请先备份并删除它，或加 --force"
+        return 0
+    fi
+    if [ "$(id -u)" = "0" ]; then
+        # 配置里有数据库密码，权限固定 600。用 root 写会变成 root 所有，
+        # 之后用自己的账户跑 start/status 就会读不到——提前说清楚。
+        warn "正在以 root 运行 init：配置将归 root 所有（权限 600），普通用户读不到。"
+        warn "建议用你自己的账户运行 init；确需 root 时，之后也要用 root 运行其它命令。"
+    fi
+    if [ -f "$CONFIG" ]; then
+        local saved="$CONFIG.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+        cp -p "$CONFIG" "$saved"
+        say "旧配置已备份到 $saved"
+    fi
+
+    if [ -z "$paper_dir" ]; then
+        if [ -d /srv ] && [ -w /srv ]; then
+            paper_dir="/srv/btcquant/data/paper"
+        else
+            paper_dir="${XDG_DATA_HOME:-$HOME/.local/share}/btcquant/data/paper"
+        fi
+    fi
+    paper_dir="$(cd -- "$(dirname -- "$paper_dir")" 2>/dev/null && pwd || echo "$(dirname -- "$paper_dir")")/$(basename -- "$paper_dir")"
+    local created=0
+    [ -e "$paper_dir" ] || created=1
+    mkdir -p "$paper_dir"
+
+    # 容器用户对齐账本目录属主：9p/drvfs 与普通 Linux 目录都需要这一步
+    local uid gid
+    uid="$(stat -c '%u' "$paper_dir")"
+    gid="$(stat -c '%g' "$paper_dir")"
+    if [ "$uid" = "0" ]; then
+        if [ "$(id -u)" = "0" ] && [ "$created" = 1 ]; then
+            chown 10001:10001 "$paper_dir"
+            uid="10001"; gid="10001"
+            say "账本目录属主为 root，已改为 10001:10001"
+        else
+            warn "账本目录 $paper_dir 属于 root，容器用户可能无法写入"
+            uid="10001"; gid="10001"
+        fi
+    fi
+    if [ ! -w "$paper_dir" ]; then
+        warn "当前账户对账本目录不可写，将由容器用户在启动前实测"
+    fi
+
+    local password instance
+    password="$(random_hex 24)"
+    instance="$(random_hex 8)"
+    [ -n "$image" ] || image="$(default_server_image)"
+    case "$image" in
+    *:*) ;;
+    *) die "镜像名要带标签：$image" ;;
+    esac
+    local proxy="${BTCQ_CONTAINER_PROXY:-}"
+    if [ -z "$proxy" ]; then
+        case "${HTTPS_PROXY:-${https_proxy:-}}" in
+        "") proxy="" ;;
+        *://127.0.0.1:* | *://localhost:*) proxy="" ;;
+        *) proxy="${HTTPS_PROXY:-${https_proxy:-}}" ;;
+        esac
+    fi
+
+    mkdir -p "$CONFIG_DIR"
+    (umask 077 && cat >"$CONFIG.tmp" <<EOF
+# 由 deploy/btcq init 生成于 $(date -u +%Y-%m-%dT%H:%M:%SZ)
+# 含数据库密码，权限必须为 600，不要提交到任何仓库。
+BTCQ_PROJECT=$project
+BTCQ_INSTANCE_ID=$instance
+
+BTCQ_SERVER_IMAGE=$image
+BTCQ_PG_IMAGE=postgres:17-alpine
+
+POSTGRES_DB=btcquant
+POSTGRES_USER=btcquant
+POSTGRES_PASSWORD=$password
+BTCQ_API_COMPAT=2
+
+BTCQ_API_PORT=$api_port
+BTCQ_PAPER_DIR=$paper_dir
+BTCQ_UID=$uid
+BTCQ_GID=$gid
+
+INSTRUMENTS=BTC-USDT,BTC-USDT-SWAP
+BACKFILL_DAYS=1
+FUNDING_DAYS=90
+SUBSCRIBE_BBO=false
+OKX_REST_BASE=https://openapi.okx.com
+
+BTCQ_CONTAINER_PROXY=$proxy
+RUST_LOG=btcq_server=info,server_core=info,sqlx=warn
+EOF
+    )
+    mv "$CONFIG.tmp" "$CONFIG"
+    chmod 600 "$CONFIG"
+    mkdir -p "$STATE_DIR"
+    ok "实例配置已写入 $CONFIG（权限 600）"
+    say "项目名     $project"
+    say "API 端口   $api_port"
+    say "账本目录   $paper_dir（容器内 /data/paper，用户 $uid:$gid）"
+    say "实例标识   $instance"
+    [ -n "$proxy" ] && say "容器代理已配置"
+    say "后端镜像   $image"
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        say "下一步：执行 deploy/btcq start"
+    else
+        say "下一步：docker load -i images.tar 导入镜像（$image），再执行 deploy/btcq start"
+    fi
+}
+
+# ---------------------------------------------------------------- start
+
+wait_healthy() {
+    local timeout="${1:-120}" started=$SECONDS
+    while [ $((SECONDS - started)) -lt "$timeout" ]; do
+        local health
+        health="$(api_health || true)"
+        if [ -n "$health" ] && printf '%s' "$health" | grep -q '"db":true'; then
+            return 0
+        fi
+        if compose ps --status running --format '{{.Service}}' 2>/dev/null | grep -qx server; then
+            :
+        else
+            local state
+            state="$(docker inspect --format '{{.State.Status}}' "${BTCQ_PROJECT}-server-1" 2>/dev/null || echo unknown)"
+            if [ "$state" = "exited" ] || [ "$state" = "dead" ]; then
+                return 2
+            fi
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+cmd_start() {
+    local build="0"
+    BTCQ_DEV_MODE=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --dev) BTCQ_DEV_MODE=1; shift ;;
+        --build) build="1"; shift ;;
+        *) die "start 未知参数 $1" ;;
+        esac
+    done
+    export BTCQ_DEV_MODE
+    if [ -n "$RELEASE_DIR" ] && { [ "$BTCQ_DEV_MODE" = 1 ] || [ "$build" = 1 ]; }; then
+        die '发行包只运行已验收的镜像，构建请在源码目录执行'
+    fi
+    check_release
+    command -v docker >/dev/null 2>&1 || die "没有 docker 命令"
+    docker info >/dev/null 2>&1 || die "Docker 守护进程不可用（WSL 里先 systemctl status docker）"
+
+    local image="$BTCQ_SERVER_IMAGE"
+    [ "$BTCQ_DEV_MODE" = "1" ] && image="$BTCQ_DEV_IMAGE"
+
+    if [ "$BTCQ_DEV_MODE" = "1" ]; then
+        if [ "$build" = "1" ]; then
+            say "构建开发镜像 ${image}（改完 Rust 只重建后端容器）"
+            compose build server
+        elif ! docker image inspect "$image" >/dev/null 2>&1; then
+            say "开发镜像不存在，先构建 ${image}"
+            compose build server
+        fi
+    else
+        if ! docker image inspect "$image" >/dev/null 2>&1; then
+            die "找不到镜像 $image：发行版请先导入 images.tar（deploy/btcq doctor 可查看检查项）"
+        fi
+    fi
+
+    # 端口冲突要说明是谁占的，而不是把 docker 的报错直接抛给用户
+    if port_in_use "$BTCQ_API_PORT"; then
+        if own_port_holder; then
+            say "端口 $BTCQ_API_PORT 已由本实例占用（${BTCQ_PROJECT}-server）"
+        else
+            die "端口 $BTCQ_API_PORT 已被占用：$(describe_port_holder "$BTCQ_API_PORT")。请停掉占用者，或在 stack.env 改 BTCQ_API_PORT 后 restart"
+        fi
+    fi
+
+    [ -d "$BTCQ_PAPER_DIR" ] || die "账本目录不存在：$BTCQ_PAPER_DIR（先跑 deploy/btcq init）"
+    # 目录可写性只对容器用户有意义：宿主机上换个账户跑脚本不该拦住启动，
+    # 所以这里只提示，真正的闸门是下面用容器用户实测那一步。
+    if [ ! -w "$BTCQ_PAPER_DIR" ]; then
+        warn "账本目录对当前用户不可写：$BTCQ_PAPER_DIR（若属主是容器用户 ${BTCQ_UID:-10001}:${BTCQ_GID:-10001} 则不影响运行）"
+    fi
+    # 真正以容器用户写一次，提前暴露挂载权限问题
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        if ! docker run --rm --pull never --user "${BTCQ_UID:-10001}:${BTCQ_GID:-10001}" \
+            -v "$BTCQ_PAPER_DIR:/data/paper" --entrypoint /bin/sh "$image" \
+            -c 'tmp=$(mktemp /data/paper/.btcq-probe.XXXXXXXX) && rm -f "$tmp"' >/dev/null 2>&1; then
+            die "容器用户 ${BTCQ_UID:-10001}:${BTCQ_GID:-10001} 无法写入 $BTCQ_PAPER_DIR。请核对目录属主（init 会按属主自动设置 BTCQ_UID/BTCQ_GID）"
+        fi
+    else
+        warn "镜像 $image 不在本地，跳过账本目录写入实测（导入镜像后再跑一次 doctor）"
+    fi
+
+    say "启动 ${BTCQ_PROJECT}（镜像 $image）"
+    compose up -d --pull never --no-build --remove-orphans
+    local result=0 timeout="${BTCQ_START_TIMEOUT:-150}"
+    wait_healthy "$timeout" || result=$?
+    if [ "$result" = "0" ]; then
+        ok "服务已就绪 http://127.0.0.1:${BTCQ_API_PORT}（实例 ${BTCQ_INSTANCE_ID}）"
+        cmd_status
+    elif [ "$result" = "2" ]; then
+        compose logs --tail=80 server || true
+        die "server 容器已退出，日志见上（数据库未就绪、迁移失败或代理不可达都会走到这里）"
+    else
+        compose ps
+        compose logs --tail=80 server || true
+        local hint="" log_dump=""
+        # 先落到变量再判断：compose 的退出码会让 pipefail 把整条管道判成失败
+        log_dump="$(compose logs --tail=200 server 2>/dev/null || true)"
+        if printf '%s' "$log_dump" | grep -q 'password authentication failed'; then
+            hint="数据库密码和命名卷里的实例对不上：卷是更早的实例初始化的，PostgreSQL 只在空卷时接受新密码。
+   恢复原配置里的 POSTGRES_PASSWORD，或使用新项目名、配置目录和空卷重新初始化。"
+        fi
+        if [ -n "$hint" ]; then
+            printf '\n%s\n\n' "$hint" >&2
+        fi
+        die "${timeout} 秒内未通过健康检查；数据库未就绪时先看 postgres 日志：deploy/btcq logs postgres"
+    fi
+}
+
+# ---------------------------------------------------------------- status / doctor
+
+cmd_status() {
+    local health="" status="" identity_rc=0
+    say "项目 ${BTCQ_PROJECT}    配置 $CONFIG"
+    compose ps --format 'table {{.Service}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true
+    if health="$(api_health)"; then
+        # 先确认端口上是不是本实例：不是的话后面所有结论都不成立
+        match_service_identity "$health" || identity_rc=$?
+        if [ "$identity_rc" -ne 0 ]; then
+            bad "端口 ${BTCQ_API_PORT} 上的服务不是本实例：期望 ${BTCQ_INSTANCE_ID}，实际 $(service_identity "$health")"
+            return 1
+        fi
+        if printf '%s' "$health" | grep -q '"db":true'; then
+            ok "API 健康（数据库可用）${health}"
+        else
+            bad "API 在响应，但数据库不可用：${health}"
+        fi
+        status="$(curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${BTCQ_API_PORT}/api/status" 2>/dev/null || true)"
+        if [ -n "$status" ]; then
+            say "链路 ${status}"
+        fi
+        printf '%s' "$health" | grep -q '"db":true' || return 1
+    else
+        bad "API 未响应 http://127.0.0.1:${BTCQ_API_PORT}/api/health"
+        return 1
+    fi
+}
+
+cmd_doctor() {
+    local failures=0 foreign="" health=""
+    check() { # check <ok|fail|warn> <message>
+        case "$1" in
+        ok) ok "$2" ;;
+        warn) bad "$2"; failures=$((failures + 0)) ;;
+        fail) bad "$2"; failures=$((failures + 1)) ;;
+        esac
+    }
+
+    say "BTCQuant 诊断  项目 ${BTCQ_PROJECT:-(未配置)}"
+    if [ ! -f "$CONFIG" ]; then
+        check fail "缺少实例配置 $CONFIG（先运行 deploy/btcq init）"
+        [ "$failures" -gt 0 ] && return 1
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        check ok "docker CLI 可用（$(docker --version 2>/dev/null | cut -d, -f1)）"
+    else
+        check fail "没有 docker CLI"
+    fi
+    if docker info >/dev/null 2>&1; then
+        check ok "Docker 守护进程可用（cgroup v$(docker info --format '{{.CgroupVersion}}' 2>/dev/null)）"
+    else
+        check fail "Docker 守护进程不可用"
+    fi
+    if docker compose version >/dev/null 2>&1; then
+        check ok "docker compose $(docker compose version --short 2>/dev/null || docker compose version)"
+    else
+        check fail "缺少 docker compose 插件"
+    fi
+
+    local perms
+    perms="$(stat -c '%a' "$CONFIG" 2>/dev/null || echo '?')"
+    if [ "$perms" = "600" ]; then
+        check ok "实例配置权限 600"
+    else
+        check fail "实例配置权限是 $perms，应为 600（含数据库密码）"
+    fi
+
+    check_release
+    local image="$BTCQ_SERVER_IMAGE"
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        local digest
+        digest="$(docker image inspect "$image" --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}' 2>/dev/null)"
+        check ok "后端镜像 $image（$digest）"
+    else
+        check fail "缺少后端镜像 $image（发行版请导入 images.tar）"
+    fi
+    if docker image inspect "$BTCQ_PG_IMAGE" >/dev/null 2>&1; then
+        check ok "数据库镜像 $BTCQ_PG_IMAGE"
+    else
+        check fail "缺少数据库镜像 $BTCQ_PG_IMAGE"
+    fi
+
+    if [ -d "$BTCQ_PAPER_DIR" ]; then
+        local owner
+        owner="$(stat -c '%u:%g' "$BTCQ_PAPER_DIR")"
+        if [ "$owner" = "${BTCQ_UID:-10001}:${BTCQ_GID:-10001}" ]; then
+            check ok "账本目录属主与容器用户一致 $owner"
+        else
+            check warn "账本目录属主 $owner 与容器用户 ${BTCQ_UID:-10001}:${BTCQ_GID:-10001} 不一致"
+        fi
+        if docker image inspect "$image" >/dev/null 2>&1; then
+            if docker run --rm --pull never --user "${BTCQ_UID:-10001}:${BTCQ_GID:-10001}" \
+                -v "$BTCQ_PAPER_DIR:/data/paper" --entrypoint /bin/sh "$image" \
+                -c 'tmp=$(mktemp /data/paper/.btcq-probe.XXXXXXXX) && rm -f "$tmp"' >/dev/null 2>&1; then
+                check ok "容器用户可写账本目录"
+            else
+                check fail "容器用户无法写入账本目录 $BTCQ_PAPER_DIR"
+            fi
+        fi
+    else
+        check fail "账本目录不存在：$BTCQ_PAPER_DIR"
+    fi
+
+    if port_in_use "$BTCQ_API_PORT"; then
+        if own_port_holder; then
+            check ok "端口 $BTCQ_API_PORT 由本实例监听"
+        elif foreign="$(api_health 2>/dev/null)" && [ -n "$foreign" ]; then
+            # 端口上是别人的实例：桌面端和 doctor 都会把它当成本实例，
+            # 只提示不足以让人发现，必须算失败。
+            check fail "端口 $BTCQ_API_PORT 上跑的是别的实例：$(service_identity "$foreign")"
+        else
+            check fail "端口 $BTCQ_API_PORT 被占用且不是本实例"
+        fi
+    else
+        check ok "端口 $BTCQ_API_PORT 空闲"
+    fi
+
+    # 身份核验：端口上应答的必须是"这个实例"。第二个实例连到已有端口时，
+    # 光看 db:true 会全部通过——这正是最容易被忽略的误连。
+    if health="$(api_health 2>/dev/null)"; then
+        local identity_rc=0
+        match_service_identity "$health" || identity_rc=$?
+        case "$identity_rc" in
+        0) check ok "服务身份与配置一致（$(service_identity "$health")）" ;;
+        1) check fail "服务身份与配置不一致：期望实例 ${BTCQ_INSTANCE_ID}，实际 $(service_identity "$health")" ;;
+        *) check fail "端口 $BTCQ_API_PORT 上不是 btcq-server：$(service_identity "$health")" ;;
+        esac
+    fi
+
+    local running
+    running="$(compose ps --status running --format '{{.Service}}' 2>/dev/null | tr '\n' ' ' || true)"
+    case "$running" in
+    *postgres*) check ok "postgres 运行中" ;;
+    *) check warn "postgres 未运行" ;;
+    esac
+    # 容器在跑不代表密码对得上：卷里存的是初始化时的密码，改过配置只有这里能看出来。
+    # 必须经项目网络连：镜像默认 pg_hba 对回环地址是 trust，从容器内部测密码永远通过。
+    if printf '%s' "$running" | grep -qw postgres; then
+        local net="${BTCQ_PROJECT}_default"
+        if docker network inspect "$net" >/dev/null 2>&1 && docker image inspect "$BTCQ_PG_IMAGE" >/dev/null 2>&1; then
+            if PGPASSWORD="$POSTGRES_PASSWORD" docker run --rm --pull never --network "$net" -e PGPASSWORD \
+                --entrypoint psql "$BTCQ_PG_IMAGE" \
+                -h postgres -U "$POSTGRES_USER" -d "$POSTGRES_DB" -X -qAt -c 'select 1' >/dev/null 2>&1; then
+                check ok "数据库认证通过（配置里的密码可用）"
+            else
+                check fail "数据库认证失败：配置密码与命名卷里的实例不一致（重新 init 过但没换卷）"
+            fi
+        fi
+    fi
+    case "$running" in
+    *server*) check ok "server 运行中" ;;
+    *) check warn "server 未运行" ;;
+    esac
+
+    local health
+    if health="$(api_health)"; then
+        if printf '%s' "$health" | grep -q '"db":true'; then
+            check ok "API 健康 $health"
+        else
+            check fail "API 在响应但数据库不可用 $health"
+        fi
+        local status
+        status="$(curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${BTCQ_API_PORT}/api/status" 2>/dev/null || true)"
+        # /api/status 的 db 是对象（{"ok":true,...}），和 /api/health 的布尔值不是同一种形状
+        if printf '%s' "$status" | grep -q '"db":{"ok":true'; then
+            check ok "本地状态接口可读，数据库可用"
+            if [[ "$status" == *'"degraded"'* || "$status" == *'"ws_connected":false'* ]]; then
+                check warn "外部行情尚未就绪，请核对 /api/status 的 history、okx 和 server 日志"
+            fi
+        else
+            check fail "行情链路不可读：$status"
+        fi
+    else
+        check warn "API 未响应（服务未启动时属正常）"
+    fi
+
+    if [ -n "${BTCQ_CONTAINER_PROXY:-}" ]; then
+        if docker image inspect "$image" >/dev/null 2>&1; then
+            # 已启动时使用实际容器的环境，避免独立 curl 成功却漏掉服务的 REST 代理。
+            local probe='IFS= read -r expected && test "$expected" = "$WS_PROXY" && test "$WS_PROXY" = "$HTTPS_PROXY" &&
+                curl -fsS --max-time 8 -o /dev/null "${OKX_REST_BASE%/}/api/v5/public/time"'
+            local -a probe_cmd
+            if [[ "$running" == *server* ]]; then
+                probe_cmd=(compose exec -T server sh -c "$probe")
+            else
+                probe_cmd=(docker run --rm -i --pull never --add-host host.docker.internal:host-gateway
+                    -e WS_PROXY -e HTTPS_PROXY -e OKX_REST_BASE --entrypoint sh "$image" -c "$probe")
+            fi
+            if printf '%s\n' "$BTCQ_CONTAINER_PROXY" | WS_PROXY="$BTCQ_CONTAINER_PROXY" HTTPS_PROXY="$BTCQ_CONTAINER_PROXY" \
+                OKX_REST_BASE="${OKX_REST_BASE:-https://openapi.okx.com}" "${probe_cmd[@]}" >/dev/null 2>&1; then
+                check ok "容器的 WebSocket 与 HTTPS 代理一致，OKX 时间接口可达"
+            else
+                check fail "容器代理配置不一致或 OKX 时间接口不可达，请核对 BTCQ_CONTAINER_PROXY 并运行 restart"
+            fi
+        fi
+    else
+        check warn "未配置容器代理（国内直连 OKX 可能频繁断线）"
+    fi
+
+    local avail
+    avail="$(df -Pk /var/lib/docker 2>/dev/null | awk 'NR==2 {print int($4/1048576)}')"
+    if [ -n "$avail" ]; then
+        if [ "$avail" -lt 5 ]; then
+            check fail "Docker 数据盘剩余 ${avail}G（不足 5G）"
+        else
+            check ok "Docker 数据盘剩余 ${avail}G"
+        fi
+    fi
+
+    if [ "$failures" -gt 0 ]; then
+        bad "$failures 项阻塞问题"
+        return 1
+    fi
+    ok "全部检查通过"
+}
+
+# ---------------------------------------------------------------- 停机 / 日志
+
+cmd_stop() {
+    local target="${1:-server}"
+    if [ "$target" = "all" ]; then
+        say "停止 ${BTCQ_PROJECT} 全部服务（保留数据卷）"
+        compose stop
+    else
+        say "停止 ${BTCQ_PROJECT} 的 $target（数据库保留）"
+        compose stop "$target"
+    fi
+}
+
+cmd_down() {
+    say "移除 ${BTCQ_PROJECT} 容器与网络（数据卷保留）"
+    compose down --remove-orphans
+}
+
+cmd_restart() {
+    local target="${1:-server}"
+    check_release
+    cmd_stop "$target"
+    cmd_start
+}
+
+cmd_logs() {
+    local service="${1:-server}"
+    shift || true
+    compose logs -f --tail=100 "$service" "$@"
+}
+
+cmd_psql() {
+    compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+}
+
+# ---------------------------------------------------------------- 备份 / 恢复
+
+# 备份逻辑与容器中的应用进程分离，不向命令行输出密码。
+bundle() {
+    python3 "$SCRIPT_DIR/bundle.py" "$@"
+}
+
+cmd_backup() {
+    bundle backup --out "$BACKUP_DIR" "$@"
+}
+
+cmd_restore() {
+    bundle restore "$@"
+}
+
+cmd_config() {
+    if [ "${1:-}" = "--kv" ]; then
+        cat <<EOF
+BTCQ_PROJECT=$BTCQ_PROJECT
+BTCQ_INSTANCE_ID=$BTCQ_INSTANCE_ID
+BTCQ_API_PORT=$BTCQ_API_PORT
+BTCQ_PAPER_DIR=$BTCQ_PAPER_DIR
+BTCQ_SERVER_IMAGE=$BTCQ_SERVER_IMAGE
+BTCQ_UID=${BTCQ_UID:-10001}
+BTCQ_GID=${BTCQ_GID:-10001}
+POSTGRES_DB=$POSTGRES_DB
+POSTGRES_USER=$POSTGRES_USER
+EOF
+        return 0
+    fi
+    say "配置文件 $CONFIG"
+    say "项目     $BTCQ_PROJECT"
+    say "实例     $BTCQ_INSTANCE_ID"
+    say "镜像     $BTCQ_SERVER_IMAGE / $BTCQ_PG_IMAGE"
+    say "API      http://127.0.0.1:${BTCQ_API_PORT}"
+    say "账本     $BTCQ_PAPER_DIR（容器用户 ${BTCQ_UID:-10001}:${BTCQ_GID:-10001}）"
+    say "数据库   ${POSTGRES_USER}@postgres:5432/${POSTGRES_DB}"
+    if [ -n "${BTCQ_CONTAINER_PROXY:-}" ]; then say "代理     已配置"; else say "代理     直连"; fi
+}
+
+cmd_version() {
+    if [ -f "$VERSION_FILE" ]; then
+        cat "$VERSION_FILE"
+    else
+        printf 'dev\n'
+    fi
+}
+
+# ---------------------------------------------------------------- 派发
+
+command="${1:-help}"
+[ $# -gt 0 ] && shift || true
+case "$command" in
+init) cmd_init "$@" ;;
+start)
+    load_config
+    cmd_start "$@"
+    ;;
+db-up)
+    load_config
+    cmd_db_up
+    ;;
+stop)
+    load_config
+    cmd_stop "$@"
+    ;;
+down)
+    load_config
+    cmd_down
+    ;;
+restart)
+    load_config
+    cmd_restart "$@"
+    ;;
+status)
+    load_config
+    cmd_status
+    ;;
+doctor)
+    load_config
+    cmd_doctor
+    ;;
+logs)
+    load_config
+    cmd_logs "$@"
+    ;;
+psql)
+    load_config
+    cmd_psql
+    ;;
+check-empty)
+    load_config
+    running="$(docker ps -q --filter "label=com.docker.compose.project=$BTCQ_PROJECT" --filter "label=com.docker.compose.service=server")"
+    [ -z "$running" ] || die "写入空库前请先停止 server"
+    ;;
+backup-source)
+    load_config
+    bundle source
+    ;;
+backup)
+    load_config
+    cmd_backup "$@"
+    ;;
+restore)
+    load_config
+    cmd_restore "$@"
+    ;;
+config)
+    load_config
+    cmd_config "$@"
+    ;;
+version) cmd_version ;;
+help | -h | --help) usage ;;
+*) usage; exit 2 ;;
+esac

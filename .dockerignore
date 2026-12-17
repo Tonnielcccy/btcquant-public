@@ -1,0 +1,55 @@
+# 只让构建上下文带上编译必需的文件。镜像里不得出现本机配置、凭据、数据与日志。
+.git
+.github
+.gitignore
+.gitattributes
+.dockerignore
+.ruff_cache
+.vscode
+.idea
+
+# 构建产物与运行时目录
+target
+**/target
+runtime
+logs
+BTCqdata
+**/BTCqdata
+backup
+dist
+
+# 本机配置与密钥
+.env
+**/.env
+infra/.env
+infra/.env.local
+
+# 非后端编译所需的内容，排除后上下文更小、漏密风险更低
+docs
+assets
+python
+contracts
+*.md
+*.dump
+*.parquet
+__pycache__
+*.py[cod]
+
+# 显式保留编译期 include_str! 引用的 SQL（在 infra/postgres 下）与依赖清单
+!Cargo.toml
+!Cargo.lock
+!crates
+!infra
+!infra/postgres
+!infra/postgres/**
+
+# Local configuration and credentials
+.env*
+**/.env*
+*.pem
+*.key
+*.pfx
+stack.env
+!THIRD_PARTY.md
+!THIRD_PARTY_RUST.txt
+!LICENSE

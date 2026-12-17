@@ -1,0 +1,30 @@
+# 开发覆盖层：与发行版同一份 compose.yaml，只加开发期需要的东西。
+#
+#   deploy/btcq start --dev        # 从源码构建镜像并重建后端容器
+#
+# 与发行版的差别只有三处：
+#   * server 从仓库源码构建，Cargo 依赖与 target 用 BuildKit 缓存，
+#     改完 Rust 只需 `deploy/btcq start --dev --build`，不用重装镜像归档。
+#   * 日志更详细。
+#   * 本机发布数据库端口，供 env/run-backtest.ps1 等直连工具使用。
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${BTCQ_PG_PORT:-5432}:5432"
+
+  server:
+    image: ${BTCQ_DEV_IMAGE:-btcq-server:dev}
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.server
+      # 构建步骤走宿主机网络：BuildKit 默认给 build 容器单独的网络命名空间，
+      # 里面的 127.0.0.1 是容器自己，连不到宿主机回环上的代理与本地缓存。
+      network: host
+      args:
+        BTCQ_VERSION: dev
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+        NO_PROXY: ${BUILD_NO_PROXY:-localhost,127.0.0.1,::1}
+    environment:
+      RUST_LOG: ${RUST_LOG:-btcq_server=debug,server_core=debug,sqlx=warn}

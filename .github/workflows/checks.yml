@@ -1,0 +1,163 @@
+name: Project checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python: '3.12'
+          - os: ubuntu-latest
+            python: '3.11'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      BTCQ_DATA_DIR: ${{ github.workspace }}/runtime/ci-data
+    steps:
+      - uses: actions/checkout@v7
+      - name: PowerShell environment restoration
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./env/test-stack.ps1
+          ./env/test-release.ps1
+      - name: Windows installer packaging and interface
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./env/test-setup.ps1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev libfontconfig1-dev libxkbcommon-dev
+      - run: python -m pip install -e "python[dev,paper]" pandas
+      - name: Select the CI Python runtime
+        run: python -c "import os,sys; open(os.environ['GITHUB_ENV'],'a',encoding='utf-8').write('BTCQ_PYTHON='+sys.executable+'\n')"
+      - name: Python regression and offline replay
+        run: python -m pytest python/tests -q -o addopts= -p no:cacheprovider
+      - name: Rust workspace regression and shared contracts
+        run: cargo test --workspace --locked
+      - name: Release compilation
+        run: cargo build -p desktop -p market-svc --release --locked
+
+  container:
+    # 镜像能不能真的跑起来、迁移能不能在空库上完成、停机是不是优雅，
+    # 这些只有把容器拉起来才验证得到。
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: btcq_test
+          POSTGRES_PASSWORD: btcq_test_only
+          POSTGRES_DB: btcquant
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U btcq_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Entry point and compose syntax
+        run: |
+          bash -n deploy/btcq
+          bash -n deploy/windows/setup/docker.sh
+          # compose 没有 -e，变量必须走 env-file（这里顺带验证必填项齐全时能渲染）
+          cat > /tmp/ci.env <<'ENV'
+          BTCQ_PROJECT=btcquant-ci
+          POSTGRES_DB=btcquant
+          POSTGRES_USER=btcq_test
+          POSTGRES_PASSWORD=btcq_test_only
+          DATABASE_URL=postgres://btcq_test:btcq_test_only@postgres:5432/btcquant?sslmode=disable
+          BTCQ_PAPER_DIR=/tmp/btcq-paper
+          BTCQ_INSTANCE_ID=ci
+          BTCQ_API_PORT=8788
+          BTCQ_CONTAINER_PROXY=http://proxy.test:7890
+          ENV
+          docker compose -f deploy/compose.yaml --env-file /tmp/ci.env config -q
+          # 渲染结果必须保留加固项，别让后续改动悄悄放松
+          rendered="$(docker compose -f deploy/compose.yaml --env-file /tmp/ci.env config)"
+          printf '%s' "$rendered" | grep -q 'read_only: true'
+          printf '%s' "$rendered" | grep -q 'user: 10001:10001'
+          printf '%s' "$rendered" | grep -q 'stop_grace_period: 1m30s'
+          printf '%s' "$rendered" | grep -Fq 'WS_PROXY: http://proxy.test:7890'
+          printf '%s' "$rendered" | grep -Fq 'HTTPS_PROXY: http://proxy.test:7890'
+          printf '%s' "$rendered" | grep -q 'host_ip: 127.0.0.1'
+      - name: Build application image
+        run: docker build -f infra/Dockerfile.server --build-arg BTCQ_VERSION=ci -t btcq-server:ci .
+      - name: Service identity is queryable without a database
+        run: docker run --rm --entrypoint /usr/local/bin/btcq-server btcq-server:ci --version | grep -q 'btcq-server'
+      - name: Runs against a real database and refuses to run as root
+        run: |
+          mkdir -p /tmp/btcq-paper
+          sudo chown 10001:10001 /tmp/btcq-paper
+          docker run -d --name btcq-ci --network host \
+            -e DATABASE_URL='postgres://btcq_test:btcq_test_only@127.0.0.1:5432/btcquant?sslmode=disable' \
+            -e API_BIND=127.0.0.1:8788 \
+            -e BTCQ_INSTANCE_ID=ci \
+            -e INSTRUMENTS=BTC-USDT \
+            -e BACKFILL_DAYS=0 \
+            -v /tmp/btcq-paper:/data/paper \
+            btcq-server:ci
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8788/api/health > /tmp/health.json; then break; fi
+            sleep 2
+          done
+          cat /tmp/health.json
+          grep -q '"db":true' /tmp/health.json
+          grep -q '"api":2' /tmp/health.json
+          grep -q '"instance":"ci"' /tmp/health.json
+          test "$(docker inspect --format '{{.Config.User}}' btcq-server:ci)" = "10001:10001"
+          curl -fsS http://127.0.0.1:8788/api/status | grep -q '"service"'
+      - name: Graceful shutdown confirms final write
+        run: |
+          docker stop --time 90 btcq-ci
+          docker logs btcq-ci 2>&1 | grep -q '最终落库已确认'
+      - if: always()
+        run: docker logs btcq-ci 2>&1 | tail -n 100
+
+  database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: btcq_test
+          POSTGRES_PASSWORD: btcq_test_only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U btcq_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      BTCQ_TEST_DATABASE_URL: postgres://btcq_test:btcq_test_only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v7
+      - name: Migrations, real queries, precision and final-write failures
+        run: cargo test -p server-core -p market-svc --locked --features server-core/test-support database_integration -- --ignored --nocapture
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e "python[pg]"
+      - run: cargo build -p market-svc --locked --features server-core/test-support
+      - name: Real process shutdown, restart, HTTP backtest and offline replay
+        run: python env/verify-reliability.py --server target/debug/btcq-server --artifacts runtime/process-acceptance

@@ -1,0 +1,51 @@
+[project]
+name = "btcquant"
+version = "0.6.1"
+description = "BTC 量化平台：回测、研究、报告与参数扫描核心"
+readme = "README.md"
+requires-python = ">=3.11"
+# 核心只依赖标准库；数据库/研究/测试依赖按需安装：
+#   pip install -e ".[pg]"          # DataClient 直连 PostgreSQL
+#   pip install -e ".[research]"    # pandas/polars/jupyter
+#   pip install -e ".[dev]"         # pytest/ruff/mypy
+dependencies = []
+
+[project.optional-dependencies]
+paper = ["websocket-client>=1.9,<2"]
+pg = ["psycopg[binary]>=3.1"]
+research = ["polars>=1.0", "numpy>=1.26", "pandas>=2", "scipy>=1.14,<2", "statsmodels>=0.14,<0.16", "scikit-learn>=1.5,<2", "openpyxl>=3.1,<4", "pyarrow>=18", "matplotlib>=3.9,<4", "jupyterlab>=4,<5", "ipykernel>=6,<8"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "psutil>=5.9"]
+
+[project.scripts]
+btcquant = "btcquant.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["btcquant*"]
+
+[tool.setuptools.package-data]
+btcquant = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+# 只把"会出错"的规则设为门禁：语法/未定义名/未使用导入/导入顺序。
+# 风格类（UP/B/SIM）会大面积改动既有代码，暂不纳入。
+select = ["E9", "F", "I"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["btcquant"]
+warn_unused_ignores = true
+ignore_missing_imports = true

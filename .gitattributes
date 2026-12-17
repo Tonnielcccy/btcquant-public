@@ -1,0 +1,7 @@
+env/*.sh text eol=lf
+deploy/btcq text eol=lf
+deploy/*.sh text eol=lf
+deploy/windows/setup/*.sh text eol=lf
+deploy/*.yaml text eol=lf
+infra/Dockerfile.server text eol=lf
+deploy/windows/*.ps1 text eol=crlf

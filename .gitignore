@@ -1,0 +1,52 @@
+# 本地环境
+infra/.env
+infra/.env.local
+env/installation.json
+
+# 备份与导出
+backup/
+*.dump
+*.parquet
+
+# 发布打包产物（env/release.ps1）
+dist/
+
+# 环境构建日志
+env/*.log
+env/*.status
+
+# 运行期产物（内置 Python 解释器、站点包、生成的配置）
+# 这部分有 400MB+、近 8000 个文件，属于"装出来的"而非"写出来的"，
+# 由 env\install-runtime.ps1 重建，不进版本库。
+runtime/
+logs/
+
+# 截图/测量产物
+docs/ui.png
+
+# Rust
+target/
+**/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.uv-cache/
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local configuration and credentials
+.env*
+**/.env*
+*.pem
+*.key
+*.pfx
+stack.env
+!infra/.env.example
+.pytest_cache/
+*.egg-info/

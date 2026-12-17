@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["crates/timeframe", "crates/paper", "crates/server-core", "crates/market-svc", "crates/desktop"]
+
+[workspace.package]
+version = "0.1.0-rc4"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+
+[workspace.dependencies]
+market-timeframe = { path = "crates/timeframe" }
+paper-trading = { path = "crates/paper" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "io-util", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "rust_decimal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+rust_decimal = "1"
+url = "2"
+rand = "0.8"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+tokio-native-tls = "0.3"
+native-tls = "0.2"
+axum = { version = "0.8", features = ["ws"] }
+iced = { version = "0.13", features = ["tokio", "image", "canvas", "advanced"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4

@@ -1,0 +1,87 @@
+# BTCQuant 后端应用镜像（btcq-server）
+#
+# 构建：
+#   docker build -f infra/Dockerfile.server -t btcq-server:local .
+#   docker build -f infra/Dockerfile.server --build-arg RUST_IMAGE=rust:1-slim-bookworm \
+#     --build-arg HTTP_PROXY=http://host:port --build-arg HTTPS_PROXY=http://host:port -t btcq-server:local .
+#
+# 要点：
+#   * 多阶段：编译层带 Rust 工具链与 OpenSSL 头文件，运行层只有程序、根证书和健康检查用的 curl。
+#   * cargo 依赖与 target 走 BuildKit 缓存挂载，重复构建只重编工作区 crate。
+#   * 编译期 include_str! 引用 infra/postgres 下的 SQL，必须一起进上下文。
+#   * 运行用户是非 root。compose 里用 BTCQ_UID/BTCQ_GID 对齐宿主目录属主，避免挂载目录不可写。
+#   * 程序自己处理 SIGTERM，镜像不引入 tini；停机宽限由 compose 的 stop_grace_period 控制。
+
+# syntax=docker/dockerfile:1.7
+
+ARG RUST_IMAGE=rust:1-slim-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS build
+
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+ARG BTCQ_VERSION=dev
+
+ENV CARGO_TERM_COLOR=never \
+    CARGO_INCREMENTAL=0 \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup
+
+WORKDIR /src
+
+# native-tls/openssl-sys 需要 pkg-config 与 OpenSSL 头文件
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY infra/postgres ./infra/postgres
+
+# 构建产物放在缓存挂载里，同一 RUN 内把二进制拷到镜像层
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    rustc --version \
+    && cargo build --locked --release -p market-svc \
+    && install -m 0755 target/release/btcq-server /usr/local/bin/btcq-server
+
+FROM ${RUNTIME_IMAGE} AS runtime
+
+ARG BTCQ_VERSION=dev
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY
+
+LABEL org.opencontainers.image.title="btcq-server" \
+      org.opencontainers.image.description="BTCQuant 行情与本地 API 服务" \
+      org.opencontainers.image.version="${BTCQ_VERSION}" \
+      org.opencontainers.image.source="https://github.com/Tonnielcccy/btcquant-public"
+
+ENV TZ=UTC \
+    API_BIND=0.0.0.0:8788 \
+    BTCQ_DATA_DIR=/data \
+    RUST_LOG=btcq_server=info,server_core=info,sqlx=warn
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 curl tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 btcq \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin btcq \
+    && mkdir -p /data/paper \
+    && chown 10001:10001 /data /data/paper
+
+COPY --from=build /usr/local/bin/btcq-server /usr/local/bin/btcq-server
+
+COPY LICENSE THIRD_PARTY.md THIRD_PARTY_RUST.txt /usr/share/doc/btcq/
+
+WORKDIR /app
+EXPOSE 8788
+
+# 数据库不可用时必须如实报告，而不是报"健康"
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=6 \
+    CMD curl -fsS http://127.0.0.1:8788/api/health | grep -q '"db":true' || exit 1
+
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/btcq-server"]

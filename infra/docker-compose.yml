@@ -1,0 +1,73 @@
+# ---- BTCQuant 本地开发栈 (WSL2 + Docker Engine) ----
+# 用法:
+#   先在项目根目录运行 .\env\init-local.ps1，然后在 infra 目录运行 docker compose up -d
+#   docker compose --profile tools up -d      # 附带 pgweb 图形界面
+#
+# 说明:
+#  * 所有端口只绑定 127.0.0.1，不对局域网暴露。
+#  * 数据卷使用 named volume(位于 WSL2 的 ext4 上)，不要把 PostgreSQL 数据目录
+#    绑到 /mnt/d —— 9p 文件系统会让 Postgres 慢一个数量级且权限行为异常。
+#  * 这份 compose 的目标是"把 Linux 服务器当作本地容器来跑"：
+#    服务边界、端口、镜像与将来上 VPS 时完全一致，迁移时只换 COMPOSE_FILE。
+
+name: btcquant
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ${BTCQ_PG_CONTAINER:-btcq-postgres}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-btcquant}
+      POSTGRES_USER: ${POSTGRES_USER:-btcquant}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_INITDB_ARGS: "--data-checksums --encoding=UTF8"
+      TZ: UTC
+      PGTZ: UTC
+    command:
+      - postgres
+      - -c
+      - timezone=UTC
+      - -c
+      - log_timezone=UTC
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=32MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - max_connections=50
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - log_min_duration_statement=500
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -q"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  # 图形化查询工具，只在 --profile tools 时启动
+  pgweb:
+    image: sosedoff/pgweb:latest
+    container_name: btcq-pgweb
+    profiles: ["tools"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGWEB_DATABASE_URL: postgres://${POSTGRES_USER:-btcquant}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-btcquant}?sslmode=disable
+    ports:
+      - "127.0.0.1:8081:8081"
+
+volumes:
+  pgdata:
+    name: btcquant-pgdata

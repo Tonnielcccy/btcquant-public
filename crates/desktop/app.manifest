@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Windows 里，一个**没有清单**的 GUI 进程会被当作 DPI 不感知：
+  系统按 100% 逻辑坐标把窗口撑开，再把整幅画面按缩放比例放大输出。
+  结果就是 iced 以为自己有 1280 逻辑像素，实际只画得出三分之一，
+  右侧（含价格轴）直接被切掉，字体也糊。
+
+  声明 per-monitor-v2 之后，窗口尺寸和缩放比例由系统按真实 DPI 提供，
+  iced 拿到的逻辑尺寸才是可信的，自绘图表才能一像素对一像素。
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="BTCQuant.Desktop" version="1.0.0.0" />
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">permonitorv2,permonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>
