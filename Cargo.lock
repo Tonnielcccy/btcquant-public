@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.0-rc4"
+version = "0.1.0-rc5"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "market-svc"
-version = "0.1.0-rc4"
+version = "0.1.0-rc5"
 dependencies = [
  "anyhow",
  "axum",
@@ -3092,7 +3092,7 @@ dependencies = [
 
 [[package]]
 name = "market-timeframe"
-version = "0.1.0-rc4"
+version = "0.1.0-rc5"
 dependencies = [
  "chrono",
 ]
@@ -3904,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "paper-trading"
-version = "0.1.0-rc4"
+version = "0.1.0-rc5"
 dependencies = [
  "rust_decimal",
  "serde",
@@ -4898,7 +4898,7 @@ dependencies = [
 
 [[package]]
 name = "server-core"
-version = "0.1.0-rc4"
+version = "0.1.0-rc5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
