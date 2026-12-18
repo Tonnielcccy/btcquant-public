@@ -2166,6 +2166,10 @@ fn main() -> iced::Result {
     }
 
     iced::application("BTCQuant", App::update, App::view)
+        .window(iced::window::Settings {
+            icon: Some(window_chrome::window_icon()),
+            ..Default::default()
+        })
         .exit_on_close_request(false)
         .decorations(false)
         .theme(App::theme)

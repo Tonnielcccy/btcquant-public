@@ -43,6 +43,10 @@ try {
     $type = $assembly.GetType('BTCQuant.Setup.Wizard',$true)
     $wizard = [Activator]::CreateInstance($type,$true)
     $window = $type.GetField('window','NonPublic,Instance').GetValue($wizard)
+    $logo = $window.FindName('BrandLogo').Source
+    if (!$logo -or $logo.PixelWidth -ne 256 -or $logo.PixelHeight -ne 256 -or $logo -ne $window.Icon) {
+        throw 'Missing BTCQuant installer logo or window icon'
+    }
     foreach ($name in 'Distro','PickApp','PickData','NetworkNotice','PrivacyDetails','Port','Next','Proxy','Progress','Recheck','ApplyProxy','Shortcut') {
         if (!$window.FindName($name)) { throw "Missing control $name" }
     }

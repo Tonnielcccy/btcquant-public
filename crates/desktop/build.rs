@@ -37,6 +37,7 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=version.rc.in");
+    println!("cargo:rerun-if-changed=../../assets/brand/btcquant.ico");
     println!("cargo:rerun-if-env-changed=BTCQ_BUILD_VERSION");
     let version =
         env::var("BTCQ_BUILD_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
@@ -58,6 +59,8 @@ fn main() {
         .replace("@FILE_VERSION@", &numbers.join("."))
         .replace("@PRODUCT_VERSION@", &version);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::copy("../../assets/brand/btcquant.ico", out.join("btcquant.ico"))
+        .expect("copy BTCQuant icon for rc.exe");
     fs::write(out.join("version.rc"), rc).expect("write Windows version resource");
     let status = Command::new(resource_compiler())
         .current_dir(&out)

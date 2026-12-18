@@ -5,8 +5,23 @@ use crate::{
     icon::{Glyph, Icon},
     theme as th, Message,
 };
-use iced::widget::{canvas, container, horizontal_space, mouse_area, row, text, tooltip};
+use iced::widget::{canvas, container, horizontal_space, image, mouse_area, row, text, tooltip};
 use iced::{Alignment, Element, Fill};
+
+const LOGO: &[u8] = include_bytes!("../../../assets/brand/btcquant.png");
+
+pub fn window_icon() -> iced::window::Icon {
+    iced::window::icon::from_file_data(LOGO, None).expect("embedded BTCQuant PNG")
+}
+
+fn logo() -> Element<'static, Message> {
+    // Reuse one texture across title bar redraws.
+    static HANDLE: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
+    let handle = HANDLE.get_or_init(|| image::Handle::from_bytes(LOGO));
+    container(image(handle.clone()).width(24).height(24))
+        .padding(iced::Padding::ZERO.left(10))
+        .into()
+}
 
 /// 无系统标题栏时保留 Windows 原生边缘缩放。
 pub fn initialize() -> iced::Task<Message> {
@@ -141,6 +156,7 @@ pub fn view<'a>(maximized: bool, heading: Option<Element<'a, Message>>) -> Eleme
     .into();
     container(
         row![
+            logo(),
             navigation,
             drag,
             control(Glyph::Minimize, Action::Minimize, "最小化"),

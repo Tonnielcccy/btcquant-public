@@ -9,6 +9,7 @@ $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
 if (!$OutDir) { $OutDir = Split-Path -Parent $Archive }
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 $src = Join-Path (Split-Path -Parent $PSScriptRoot) 'deploy\windows\setup'
+$brand = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\brand'
 $fx = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
 $compiler = Join-Path $fx 'csc.exe'
 if (!(Test-Path -LiteralPath $compiler)) { throw '需要 Windows x64 的 .NET Framework 4.8' }
@@ -54,6 +55,7 @@ using System.Reflection;
         ForEach-Object { "/reference:$fx\WPF\$_" }
     $sources = @(Get-ChildItem -LiteralPath $src -Filter '*.cs' -File | ForEach-Object FullName)
     & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /utf8output /warnaserror+ @references `
+        "/win32icon:$brand\btcquant.ico" "/resource:$brand\btcquant.png,logo" `
         "/win32manifest:$src\setup.manifest" "/resource:$src\Wizard.xaml,wizard" "/resource:$src\docker.sh,docker" `
         /resource:desktop.tar.gz,desktop /out:BTCQuant-Setup.exe Payload.cs @sources
     if ($LASTEXITCODE -ne 0) { throw '安装向导编译失败' }

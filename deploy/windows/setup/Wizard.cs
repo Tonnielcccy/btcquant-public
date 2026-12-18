@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace BTCQuant.Setup
 {
@@ -57,6 +58,9 @@ namespace BTCQuant.Setup
         {
             using (var source = Assembly.GetExecutingAssembly().GetManifestResourceStream("wizard"))
                 window = (Window)XamlReader.Load(source);
+            using (var logo = Assembly.GetExecutingAssembly().GetManifestResourceStream("logo"))
+                window.Icon = BitmapFrame.Create(logo, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+            Find<Image>("BrandLogo").Source = window.Icon;
             window.MaxHeight = SystemParameters.WorkArea.Height;
             window.MaxWidth = SystemParameters.WorkArea.Width;
             window.SizeChanged += KeepOnScreen;

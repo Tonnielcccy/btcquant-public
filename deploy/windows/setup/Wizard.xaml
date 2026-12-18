@@ -50,9 +50,7 @@
       <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
     <DockPanel Margin="26,23,26,20">
-      <Border Width="34" Height="34" Background="#087965" CornerRadius="9">
-        <Path Stroke="White" StrokeThickness="2.4" StrokeLineJoin="Round" Data="M 6,23 L 14,15 19,20 28,10 M 21,10 L 28,10 28,17"/>
-      </Border>
+      <Image x:Name="BrandLogo" Width="34" Height="34" RenderOptions.BitmapScalingMode="HighQuality"/>
       <TextBlock x:Name="Product" DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="#5F737B" FontSize="12"/>
       <TextBlock x:Name="Heading" Text="安装 BTCQuant" FontSize="22" FontWeight="SemiBold"
                  Margin="11,0,0,0" VerticalAlignment="Center"/>

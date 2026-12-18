@@ -1,4 +1,4 @@
-# BTCQuant
+# <img src="assets/brand/btcquant.png" alt="" width="40" height="40" align="center"> BTCQuant
 
 在 Windows 上查看 OKX 现货和永续合约行情，用 Python 编写策略，再回到 K 线上逐笔核对模拟成交。行情、Jupyter 笔记本和回测报告都保存在本机。
 
