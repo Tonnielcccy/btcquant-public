@@ -6,21 +6,21 @@
 
 > **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请从本仓库的 [Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载。来源不明或系统报告威胁时，请停止安装。
 
-![BTCQuant 图形复盘，BTC-USDT 分钟 K 线上的买卖标记、持仓区间和第 5 笔模拟成交](docs/screenshots/rc4/replay.png)
+![BTCQuant RC5 图形复盘，BTC-USDT 分钟 K 线上的买卖标记、持仓区间和第 13 笔模拟成交](docs/screenshots/rc5/replay.png)
 
-**图形复盘**　上图选中了第 5 笔模拟成交。点击 `B`（买入）或 `S`（卖出），可在图表下方核对成交时间、价格和手续费。[查看复盘操作](docs/backtest-review.md)
+**图形复盘**　图中选中了第 13 笔模拟成交，绿色阴影标出了这次买入后的持仓区间。点击 `B`（买入）或 `S`（卖出），可在图表下方核对成交时间、价格和手续费。[查看复盘操作](docs/backtest-review.md)
 
 ## 界面预览
 
-以下是 RC4 的实际运行截图。RC5 更新了窗口图标和标题栏，图中的操作步骤仍然适用。点击图片可查看原图。
+以下是 BTCQuant RC5 的实际运行截图。点击图片可查看原图。
 
 | [行情](#查看行情和增加回测品种) · 切换品种、周期和技术指标 | [研究](#在-notebook-中检查数据) · 用分钟行情绘制双均线 |
 | --- | --- |
-| [![BTC/USDT 永续合约的分钟 K 线、成交量和行情同步状态](docs/screenshots/rc4/market.png)](docs/screenshots/rc4/market.png) | [![内置 Jupyter Notebook 绘制 BTC 现货收盘价与 5、20 分钟均线](docs/screenshots/rc4/notebook.png)](docs/screenshots/rc4/notebook.png) |
+| [![BTC/USDT 永续合约的分钟 K 线、成交量和行情同步状态](docs/screenshots/rc5/market.png)](docs/screenshots/rc5/market.png) | [![内置 Jupyter Notebook 绘制 BTC 现货收盘价与 5、20 分钟均线](docs/screenshots/rc5/notebook.png)](docs/screenshots/rc5/notebook.png) |
 | **[策略编辑](#跑通第一次回测)** · 对照 Python 源码与运行输出 | **[收益概览](docs/backtest-results.md)** · 对比策略、基准和回撤 |
-| [![策略工作区左侧显示双均线策略代码，右侧显示本次回测输出](docs/screenshots/rc4/editor.png)](docs/screenshots/rc4/editor.png) | [![双均线测试的收益概览、基准曲线和回撤曲线](docs/screenshots/rc4/overview.png)](docs/screenshots/rc4/overview.png) |
+| [![策略工作区左侧显示双均线策略代码，右侧显示本次回测输出](docs/screenshots/rc5/editor.png)](docs/screenshots/rc5/editor.png) | [![双均线测试的收益概览、基准曲线和回撤曲线](docs/screenshots/rc5/overview.png)](docs/screenshots/rc5/overview.png) |
 
-行情图展示 BTC 永续合约。研究、策略编辑、收益概览和图形复盘使用同一次 **BTC 现货**回测。随附的[双均线测试策略](python/strategies/ma_cross.py)在这 240 根分钟线上产生了 17 笔模拟成交。四小时样本仅用于验证流程，年化指标不适合用于评价策略。
+行情图展示 BTC 永续合约。研究、策略编辑、收益概览和图形复盘使用同一次 **BTC 现货**回测。随附的[双均线测试策略](python/strategies/ma_cross.py)在这 240 根分钟线上产生了 21 笔模拟成交。四小时样本仅用于验证流程，年化指标不适合用于评价策略。
 
 **查看行情、研究、回测和[本地模拟](#启动本地模拟)都无需 OKX API 密钥。** 行情服务启动后会自动连接 OKX 获取公开行情。连接交易所账户是可选功能，选择实盘账户并确认运行或推送信号后会使用真实资金下单。
 
