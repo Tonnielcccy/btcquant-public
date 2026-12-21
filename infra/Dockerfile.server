@@ -57,6 +57,7 @@ ARG NO_PROXY
 LABEL org.opencontainers.image.title="btcq-server" \
       org.opencontainers.image.description="BTCQuant 行情与本地 API 服务" \
       org.opencontainers.image.version="${BTCQ_VERSION}" \
+      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0" \
       org.opencontainers.image.source="https://github.com/Tonnielcccy/btcquant-public"
 
 ENV TZ=UTC \

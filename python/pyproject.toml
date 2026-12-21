@@ -3,6 +3,8 @@ name = "btcquant"
 version = "0.6.1"
 description = "BTC 量化平台：回测、研究、报告与参数扫描核心"
 readme = "README.md"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # 核心只依赖标准库；数据库/研究/测试依赖按需安装：
 #   pip install -e ".[pg]"          # DataClient 直连 PostgreSQL
@@ -20,7 +22,7 @@ dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "psutil>=5.9"]
 btcquant = "btcquant.__main__:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

@@ -1,6 +1,6 @@
 # Third-party notices
 
-BTCQuant's [MIT license](LICENSE) applies to the project's own code. Other components retain their copyrights, licenses and trademarks.
+BTCQuant's [PolyForm Noncommercial License 1.0.0](LICENSE) applies to the project's own code. Other components retain their copyrights, licenses and trademarks.
 
 - **Noto Sans SC**. The Windows desktop includes the unmodified [Noto CJK](https://github.com/notofonts/noto-cjk) font under the SIL Open Font License 1.1. See `assets/fonts/OFL.txt` in the source tree or `OFL.txt` in the archives.
 - **Rust**. [Package list and license texts](THIRD_PARTY_RUST.txt) cover normal dependencies of the Windows desktop and Linux server, based on Cargo.lock and the target-specific dependency trees. Where an upstream package offers alternative licenses, the included notices may contain multiple options.

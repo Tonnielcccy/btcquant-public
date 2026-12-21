@@ -2,6 +2,8 @@
 
 在 Windows 上查看 OKX 现货和永续合约行情，用 Python 编写策略，再回到 K 线上逐笔核对模拟成交。行情、Jupyter 笔记本和回测报告都保存在本机。
 
+**当前源码仅限非商业使用。** 商业使用须另行取得授权。详见 [PolyForm Noncommercial 1.0.0](LICENSE)。
+
 **[下载 Windows x64 预发布版 v0.1.0-rc5](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc5)**　·　[安装步骤](#首次部署)　·　[第一次回测](#跑通第一次回测)　·　[Python SDK](docs/sdk-tutorial.md)　·　[常见问题](#常见问题)
 
 > **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请从本仓库的 [Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载。来源不明或系统报告威胁时，请停止安装。
@@ -367,4 +369,8 @@ plt.show()
 
 仅导入可信的 Python 脚本。脚本在当前用户权限下执行，能够读取本机文件和访问网络。请先用本地模拟账户测试，勿将密钥、配置文件、交易记录或未脱敏的日志上传到公开仓库。双均线示例只用于测试程序功能。
 
-项目源码按 [MIT 许可证](LICENSE) 发布。字体、运行时、依赖与容器组件适用各自的许可条款，详见[第三方声明](THIRD_PARTY.md)。
+BTCQuant 自有代码采用 [PolyForm Noncommercial 1.0.0](LICENSE)。你可以按许可条款进行非商业使用、修改和分发。分发时须提供许可证全文或其网址，并保留所有 `Required Notice:` 声明。教育机构、公益组织等的许可范围以原文为准。
+
+未经另行授权，请勿将本项目用于商业产品、收费托管或向客户提供付费量化分析服务。
+
+本次变更不追溯到此前按 MIT 许可发布的版本，包括 [RC4](https://github.com/Tonnielcccy/btcquant-public/blob/v0.1.0-rc4/LICENSE) 和 [RC5](https://github.com/Tonnielcccy/btcquant-public/blob/v0.1.0-rc5/LICENSE)。字体、运行时、依赖和容器组件仍适用各自的许可条款，详见[第三方声明](THIRD_PARTY.md)。

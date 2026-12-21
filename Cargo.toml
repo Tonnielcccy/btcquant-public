@@ -6,7 +6,7 @@ members = ["crates/timeframe", "crates/paper", "crates/server-core", "crates/mar
 version = "0.1.0-rc5"
 edition = "2021"
 rust-version = "1.80"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace.dependencies]
 market-timeframe = { path = "crates/timeframe" }
