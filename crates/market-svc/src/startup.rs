@@ -219,10 +219,10 @@ pub async fn maintain(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     loop {
-        if let Err(error) = mark_history::repair(rest.clone(), &pool, &inst).await {
+        if let Err(error) = mark_history::repair(rest.clone(), &pool, &inst, true).await {
             warn!(%inst, %error, "标记价格自动回补失败，下次继续");
         }
-        match backfill::repair_gaps(&rest, &pool, &inst).await {
+        match backfill::repair_gaps(&rest, &pool, &inst, true).await {
             Ok(stats) if stats.rows_written > 0 => hub.invalidate_history(&inst).await,
             Err(error) => warn!(%inst, %error, "历史缺口自动修复失败，下次继续"),
             _ => {}

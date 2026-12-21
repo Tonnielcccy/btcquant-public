@@ -292,8 +292,8 @@ impl App {
     fn data_source_badge(&self) -> Element<'_, Message> {
         let (label, help, color) = match self.collected {
             Some(false) => (
-                "临时行情 · 暂不支持回测",
-                "行情按需获取，仅供查看。当前品种尚未持续采集历史数据。",
+                "临时行情 · 仅供浏览",
+                "临时行情仅供查看。回测可用已保存的历史区间。",
                 th::warn(),
             ),
             Some(true) => (

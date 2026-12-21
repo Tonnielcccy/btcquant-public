@@ -74,7 +74,8 @@ struct SourceState {
 pub struct Hub {
     daily_cache: crate::candle_cache::DailyCache,
     pool: PgPool,
-    rest: Arc<OkxRest>,
+    pub(crate) rest: Arc<OkxRest>,
+    downloaded: RwLock<std::collections::HashSet<String>>,
     /// 往 WS 连接里增删订阅
     subs: mpsc::UnboundedSender<SubUpdate>,
     /// 启动配置里采集的标的：这些走数据库，不进这里
@@ -95,6 +96,7 @@ impl Hub {
         collected: Vec<String>,
     ) -> Self {
         Self {
+            downloaded: Default::default(),
             daily_cache: crate::candle_cache::DailyCache::new(pool.clone()),
             pool,
             rest,
@@ -111,6 +113,28 @@ impl Hub {
     /// 这个标的的行情是不是由本服务持续采集（数据库里有完整历史）。
     pub fn is_collected(&self, inst_id: &str) -> bool {
         self.collected.iter().any(|i| i == inst_id)
+    }
+
+    // 历史下载只对用户主动请求的分钟开放回测，不把临时 WS 缓存当作历史。
+    pub async fn restore_downloads(&self) -> Result<()> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT inst_id FROM market.instrument i WHERE NOT (inst_id=ANY($1))
+             AND EXISTS (SELECT 1 FROM market.candle_1m c WHERE c.inst_id=i.inst_id
+                         AND source='download' AND is_closed)",
+        )
+        .bind(&self.collected)
+        .fetch_all(&self.pool)
+        .await?;
+        self.downloaded.write().await.extend(rows);
+        Ok(())
+    }
+
+    pub async fn downloaded(&self, inst: &str) -> bool {
+        self.downloaded.read().await.contains(inst)
+    }
+
+    pub async fn record_download(&self, inst: &str) {
+        self.downloaded.write().await.insert(inst.to_owned());
     }
 
     pub async fn invalidate_history(&self, inst: &str) {
@@ -167,7 +191,7 @@ impl Hub {
     }
 
     /// 保证目录可用。返回 `false` 表示拿不到（网络/代理问题）。
-    async fn ensure_catalog(&self) -> bool {
+    pub(crate) async fn ensure_catalog(&self) -> bool {
         if self.catalog_fresh().await {
             return true;
         }

@@ -52,6 +52,7 @@ pub struct AppState {
 /// 采集链路状态，由 live 写入器更新、由 `/api/status` 读取。
 #[derive(Default)]
 pub struct LinkStatus {
+    pub downloads: crate::download::Downloads,
     pub history: crate::startup::History,
     /// OKX 行情 WebSocket 当前是否连着
     pub okx_ws: AtomicBool,
@@ -72,6 +73,7 @@ pub struct LinkStatus {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(crate::paper::routes())
+        .merge(crate::download::routes())
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/instruments", get(instruments))
@@ -283,7 +285,7 @@ struct CandleQuery {
     /// 只取早于这个时间戳（秒）的数据，用于向左翻页加载历史
     #[serde(default)]
     end: Option<i64>,
-    /// 回测只允许读取持续采集的品种，不能把临时行情当历史数据。
+    /// 回测只读取持续采集或主动下载的分钟，排除临时行情。
     #[serde(default)]
     require_collected: bool,
 }
@@ -355,9 +357,10 @@ async fn candles(
     let minutes = period.seconds() / 60;
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     let collected = st.hub.is_collected(&q.inst);
-    if q.require_collected && !collected {
+    let downloaded = q.require_collected && !collected && st.hub.downloaded(&q.inst).await;
+    if q.require_collected && !collected && !downloaded {
         return Err(invalid_request(&format!(
-            "{} 当前仅提供临时行情，暂不支持回测；请选择已持续采集历史数据的品种",
+            "{} 当前仅提供临时行情，请先在「设置 → 历史数据」中下载回测区间",
             q.inst
         )));
     }
@@ -386,7 +389,7 @@ async fn candles(
     // 没采集过的标的：按需向交易所要，不经过数据库。
     // 它们本来就是为了"随便看一眼"存在的，把整套历史灌进 candle_1m
     // 要翻上百页；直接取交易所现成的周期 K 线是一次请求。
-    if !collected {
+    if !collected && !downloaded {
         let bars = st
             .hub
             .candles(&q.inst, period, limit, end)
@@ -405,11 +408,13 @@ async fn candles(
     }
 
     if minutes > 1440 {
-        let bars = st
-            .hub
-            .long_candles(&q.inst, period, limit, end)
-            .await
-            .map_err(query_failed)?;
+        let bars = if downloaded {
+            crate::candle_cache::query_period(&st.pool, &q.inst, period, limit, end, None, true)
+                .await
+        } else {
+            st.hub.long_candles(&q.inst, period, limit, end).await
+        }
+        .map_err(query_failed)?;
         let tick_sz = sqlx::query_scalar::<_, Decimal>(
             "SELECT tick_sz FROM market.instrument WHERE inst_id = $1",
         )
@@ -433,6 +438,7 @@ async fn candles(
                  FROM market.candle_1m
                 WHERE inst_id = $1
                   AND ($2::timestamptz IS NULL OR ts < $2)
+                  AND (NOT $4 OR (source='download' AND is_closed))
                 ORDER BY ts DESC LIMIT $3";
 
     let rows: Vec<(
@@ -447,6 +453,7 @@ async fn candles(
         .bind(&q.inst)
         .bind(end)
         .bind(need_1m)
+        .bind(downloaded)
         .fetch_all(&st.pool)
         .await
     {
@@ -791,7 +798,7 @@ pub(crate) fn aggregate_period(bars: &[Candle], period: Timeframe, base: Timefra
 }
 
 #[cfg(test)]
-mod history_tests {
+pub(crate) mod history_tests {
     use super::*;
 
     #[test]
@@ -1033,7 +1040,7 @@ mod history_tests {
             .all(|w| (w[1].ts - w[0].ts).num_seconds() == 420));
     }
 
-    fn offline_state() -> AppState {
+    pub(crate) fn offline_state() -> AppState {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(20))
             .connect_lazy("postgres://test@127.0.0.1:1/test")
@@ -1223,6 +1230,7 @@ struct InstCoverage {
 
 #[derive(Serialize)]
 struct StatusDto {
+    download: Option<crate::download::Progress>,
     history: crate::startup::Phases,
     service: ServiceInfo,
     server: ServerPart,
@@ -1248,6 +1256,7 @@ async fn status(State(st): State<AppState>) -> impl IntoResponse {
     let started = st.link.started_at;
 
     Json(StatusDto {
+        download: st.link.downloads.snapshot(),
         history: st.link.history.snapshot(),
         service: service_info(),
         server: ServerPart {

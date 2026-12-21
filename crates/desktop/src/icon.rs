@@ -28,6 +28,9 @@ pub enum Glyph {
     Menu,
     ChevronDown,
     ChevronUp,
+    Calendar,
+    ChevronLeft,
+    ChevronRight,
     Minimize,
     Maximize,
     Restore,
@@ -74,6 +77,40 @@ impl<M> Program<M> for Icon {
         let thin = Stroke::default().with_width(1.3 * s).with_color(self.color);
 
         match self.glyph {
+            Glyph::Calendar => {
+                frame.stroke(
+                    &Path::new(|b| {
+                        b.move_to(p(4., 5.));
+                        b.line_to(p(20., 5.));
+                        b.line_to(p(20., 21.));
+                        b.line_to(p(4., 21.));
+                        b.close();
+                        b.move_to(p(4., 10.));
+                        b.line_to(p(20., 10.));
+                        for x in [8., 16.] {
+                            b.move_to(p(x, 3.));
+                            b.line_to(p(x, 7.));
+                        }
+                    }),
+                    stroke,
+                );
+                frame.stroke(&Path::line(p(8., 15.), p(11., 15.)), stroke);
+            }
+            Glyph::ChevronLeft | Glyph::ChevronRight => {
+                let (a, b) = if self.glyph == Glyph::ChevronLeft {
+                    (15., 8.)
+                } else {
+                    (9., 16.)
+                };
+                frame.stroke(
+                    &Path::new(|line| {
+                        line.move_to(p(a, 5.));
+                        line.line_to(p(b, 12.));
+                        line.line_to(p(a, 19.));
+                    }),
+                    stroke,
+                );
+            }
             Glyph::ChevronUp => {
                 frame.stroke(
                     &Path::new(|b| {
@@ -291,20 +328,18 @@ impl<M> Program<M> for Icon {
             }
             // 数据库圆柱
             Glyph::Data => {
-                let top = Path::new(|b| {
-                    b.move_to(p(4.0, 7.0));
-                    b.line_to(p(4.0, 17.0));
-                    b.line_to(p(20.0, 17.0));
-                    b.line_to(p(20.0, 7.0));
+                let cylinder = Path::new(|b| {
+                    b.move_to(p(4.0, 6.0));
+                    b.bezier_curve_to(p(4.0, 2.0), p(20.0, 2.0), p(20.0, 6.0));
+                    b.line_to(p(20.0, 18.0));
+                    b.bezier_curve_to(p(20.0, 22.0), p(4.0, 22.0), p(4.0, 18.0));
+                    b.close();
+                    for y in [6.0, 12.0] {
+                        b.move_to(p(4.0, y));
+                        b.bezier_curve_to(p(4.0, y + 4.0), p(20.0, y + 4.0), p(20.0, y));
+                    }
                 });
-                frame.stroke(&top, thin);
-                let lid = Path::circle(p(12.0, 7.0), 8.0 * s);
-                frame.stroke(&lid, thin);
-                let mid = Path::new(|b| {
-                    b.move_to(p(4.0, 12.0));
-                    b.line_to(p(20.0, 12.0));
-                });
-                frame.stroke(&mid, thin);
+                frame.stroke(&cylinder, stroke);
             }
             // 设置：三条调节滑杆。
             Glyph::Settings => {
@@ -365,6 +400,9 @@ mod tests {
             Glyph::Backtest,
             Glyph::Paper,
             Glyph::Data,
+            Glyph::Calendar,
+            Glyph::ChevronLeft,
+            Glyph::ChevronRight,
             Glyph::Settings,
             Glyph::Menu,
             Glyph::Minimize,
@@ -375,6 +413,9 @@ mod tests {
             Glyph::Import,
             Glyph::Folder,
         ];
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 17);
+        for (index, glyph) in all.iter().enumerate() {
+            assert!(!all[..index].contains(glyph));
+        }
     }
 }

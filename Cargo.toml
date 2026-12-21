@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/timeframe", "crates/paper", "crates/server-core", "crates/market-svc", "crates/desktop"]
 
 [workspace.package]
-version = "0.1.0-rc5"
+version = "0.1.0-rc6"
 edition = "2021"
 rust-version = "1.80"
 license = "PolyForm-Noncommercial-1.0.0"

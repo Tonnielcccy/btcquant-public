@@ -13,6 +13,7 @@ mod client;
 mod code_editor;
 mod data;
 mod deletion;
+mod download;
 mod fmt;
 mod icon;
 mod indicator_picker;
@@ -67,6 +68,7 @@ const MAX_BARS: usize = 6000;
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Page(Page),
+    Download(download::Msg),
     /// 直接切到某个标的（搜索结果点击）
     Inst(Inst),
     /// 同一交易对切换现货/永续
@@ -176,6 +178,7 @@ pub(crate) struct App {
     pub(crate) indicators: chart::indicators::Selection,
     pub(crate) indicator_editor: indicator_picker::Editor,
     market: market_state::State,
+    downloads: download::State,
     pub(crate) collected: Option<bool>,
     pub(crate) counterpart_available: Option<bool>,
 
@@ -255,6 +258,7 @@ impl App {
             indicators: chart::indicators::Selection::default(),
             indicator_editor: indicator_picker::Editor::default(),
             market: market_state::State::default(),
+            downloads: download::State::default(),
             collected: None,
             counterpart_available: None,
 
@@ -328,6 +332,10 @@ impl App {
                 Ok("backtest") => Page::Backtest,
                 Ok("paper") => Page::Paper,
                 Ok("settings") => Page::Settings,
+                Ok("settings-history") => {
+                    app.settings_section = settings::Section::History;
+                    Page::Settings
+                }
                 _ => app.preferences.initial_page(),
             }
         };
@@ -392,6 +400,23 @@ impl App {
     }
 
     fn update_inner(&mut self, msg: Message) -> Task<Message> {
+        if self.calendar_open() {
+            match &msg {
+                Message::Escape | Message::CapturedEscape => {
+                    self.close_calendar();
+                    return Task::none();
+                }
+                Message::Symbol(symbol::Msg::Open)
+                | Message::ArrowKey(_)
+                | Message::KeyPan(_)
+                | Message::ResetPrice
+                | Message::ToggleChartMax => return Task::none(),
+                Message::Page(_) | Message::Settings(settings::Msg::Section(_)) => {
+                    self.close_calendar()
+                }
+                _ => {}
+            }
+        }
         if self.deleting()
             && matches!(
                 &msg,
@@ -593,6 +618,7 @@ impl App {
                 });
             }
             Message::CloseNow(id) => return iced::window::close(id),
+            Message::Download(msg) => self.update_download(msg),
             Message::Page(p) => {
                 let returning_from_settings =
                     self.page == Page::Settings && p == self.settings_return_page;
@@ -612,6 +638,9 @@ impl App {
                     persist_settings(self);
                 }
                 match p {
+                    Page::Settings if self.settings_section == settings::Section::History => {
+                        self.open_history_settings()
+                    }
                     Page::Paper => {
                         self.paper.service_waiting = self.market.service_starting;
                         if self.market.service_starting {
@@ -1432,10 +1461,19 @@ impl App {
                 )
                 .on_press(Message::Settings(settings::Msg::Close)),
             );
-            stack![body, backdrop, self.settings_view()]
-                .width(Fill)
-                .height(Fill)
-                .into()
+            let calendar = self.calendar_view();
+            let settings = stack![
+                body,
+                backdrop,
+                motion::overlay_gate(self.symbol.open || calendar.is_some(), self.settings_view())
+            ]
+            .width(Fill)
+            .height(Fill);
+            if let Some(picker) = calendar {
+                settings.push(picker).into()
+            } else {
+                settings.into()
+            }
         } else {
             stack![body].width(Fill).height(Fill).into()
         };

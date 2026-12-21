@@ -174,7 +174,7 @@ class ApiClient:
         """K 线原始列表（价格是字符串，避免浮点误差）。
 
         `end` 传 unix 秒表示"只要这个时间之前的"，用于向左翻页。
-        `require_collected=True` 用于回测，拒绝未持续采集的临时品种。
+        `require_collected=True` 用于回测，读取持续采集或主动下载的数据，排除临时浏览的行情。
         """
         if limit < 1:
             raise ValueError("limit 必须 ≥ 1")

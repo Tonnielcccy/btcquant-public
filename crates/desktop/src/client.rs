@@ -112,7 +112,7 @@ pub struct ServiceInfoDto {
 
 // ------------------------------------------------------------------ 请求
 
-fn client() -> reqwest::Client {
+pub(crate) fn client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -131,7 +131,7 @@ fn client() -> reqwest::Client {
 /// 服务端在 4xx/5xx 时会带 `{"error": "OKX 没有标的 XAU-USDT"}`。
 /// 这里必须把它读出来：只显示 "服务返回 404 Not Found"，
 /// 等于把"为什么没有"藏起来，用户只能猜。
-async fn api_error(resp: reqwest::Response) -> String {
+pub(crate) async fn api_error(resp: reqwest::Response) -> String {
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -322,6 +322,8 @@ pub enum LiveEvent {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StatusDto {
+    #[serde(default)]
+    pub download: Option<crate::download::Progress>,
     #[serde(default)]
     pub history: std::collections::BTreeMap<String, String>,
     pub server: ServerPart,

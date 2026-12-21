@@ -5,7 +5,12 @@ use sqlx::{PgPool, QueryBuilder};
 use std::{sync::Arc, time::Duration};
 use tracing::info;
 
-pub async fn repair(rest: Arc<OkxRest>, pool: &PgPool, inst: &str) -> anyhow::Result<()> {
+pub async fn repair(
+    rest: Arc<OkxRest>,
+    pool: &PgPool,
+    inst: &str,
+    automatic: bool,
+) -> anyhow::Result<()> {
     if !inst.ends_with("-SWAP") {
         return Ok(());
     }
@@ -15,8 +20,8 @@ pub async fn repair(rest: Arc<OkxRest>, pool: &PgPool, inst: &str) -> anyhow::Re
         .execute(&mut *lock)
         .await?;
     let bounds: (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT min(ts), LEAST(max(ts), date_trunc('minute',now()) - interval '2 minutes') FROM market.candle_1m WHERE inst_id=$1 AND is_closed")
-        .bind(inst).fetch_one(pool).await?;
+        "SELECT min(ts), LEAST(max(ts), date_trunc('minute',now()) - interval '2 minutes') FROM market.candle_1m WHERE inst_id=$1 AND is_closed AND (NOT $2 OR source <> 'download')")
+        .bind(inst).bind(automatic).fetch_one(pool).await?;
     let (Some(start), Some(last)) = bounds else {
         return Ok(());
     };
@@ -90,27 +95,32 @@ async fn download(
             .iter()
             .filter(|c| c.is_closed && c.ts >= start && c.ts < end)
             .collect();
-        if !rows.is_empty() {
-            let mut q = QueryBuilder::new(
-                "INSERT INTO market.mark_candle_1m (inst_id,ts,open,high,low,close,is_closed) ",
-            );
-            q.push_values(rows, |mut b, c| {
-                b.push_bind(&c.inst_id)
-                    .push_bind(c.ts)
-                    .push_bind(c.open)
-                    .push_bind(c.high)
-                    .push_bind(c.low)
-                    .push_bind(c.close)
-                    .push_bind(c.is_closed);
-            });
-            q.push(" ON CONFLICT(inst_id,ts) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, is_closed=excluded.is_closed, synced_at=now()");
-            q.build().execute(&pool).await?;
-        }
+        store_marks(&pool, &rows).await?;
         cursor = oldest;
         pages += 1;
         if pages % 50 == 0 {
             info!(%inst,%start,%end,pages,%cursor,"标记历史回补进度");
         }
+    }
+    Ok(())
+}
+
+pub(crate) async fn store_marks(pool: &PgPool, rows: &[&Candle]) -> anyhow::Result<()> {
+    if !rows.is_empty() {
+        let mut q = QueryBuilder::new(
+            "INSERT INTO market.mark_candle_1m (inst_id,ts,open,high,low,close,is_closed) ",
+        );
+        q.push_values(rows.iter().copied(), |mut b, c| {
+            b.push_bind(&c.inst_id)
+                .push_bind(c.ts)
+                .push_bind(c.open)
+                .push_bind(c.high)
+                .push_bind(c.low)
+                .push_bind(c.close)
+                .push_bind(c.is_closed);
+        });
+        q.push(" ON CONFLICT(inst_id,ts) DO UPDATE SET open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, is_closed=excluded.is_closed, synced_at=now()");
+        q.build().execute(pool).await?;
     }
     Ok(())
 }

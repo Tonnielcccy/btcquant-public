@@ -101,11 +101,13 @@ pub async fn upsert_candles(pool: &PgPool, candles: &[Candle]) -> Result<u64> {
             .push_bind(c.source.as_str());
     });
 
+    // A late live update must not erase the provenance or closed state of a downloaded minute.
     qb.push(
         " ON CONFLICT (inst_id, ts) DO UPDATE SET \
             open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low, close = EXCLUDED.close, \
             vol = EXCLUDED.vol, vol_ccy = EXCLUDED.vol_ccy, vol_quote = EXCLUDED.vol_quote, \
-            is_closed = EXCLUDED.is_closed, source = EXCLUDED.source, ingested_at = now()",
+            is_closed = EXCLUDED.is_closed, source = EXCLUDED.source, ingested_at = now() \
+         WHERE candle_1m.source <> 'download' OR EXCLUDED.source = 'download'",
     );
 
     let res = qb.build().execute(pool).await?;

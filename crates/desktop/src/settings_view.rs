@@ -93,7 +93,7 @@ fn label(title: &str) -> Element<'static, Message> {
         .into()
 }
 
-fn setting(
+pub(crate) fn setting(
     title: &str,
     control: Element<'static, Message>,
     compact: bool,
@@ -112,7 +112,10 @@ fn setting(
     container(content).padding([13, 16]).width(Fill).into()
 }
 
-fn group(title: &str, items: Vec<Element<'static, Message>>) -> Element<'static, Message> {
+pub(crate) fn group(
+    title: &str,
+    items: Vec<Element<'static, Message>>,
+) -> Element<'static, Message> {
     let mut rows = column![];
     for (index, item) in items.into_iter().enumerate() {
         if index > 0 {
@@ -262,7 +265,8 @@ fn section_glyph(section: Section) -> Glyph {
         Section::Workspace => Glyph::Research,
         Section::Storage => Glyph::Folder,
         Section::Accounts => Glyph::Paper,
-        Section::System => Glyph::Data,
+        Section::History => Glyph::Data,
+        Section::System => Glyph::Log,
     }
 }
 
@@ -354,6 +358,7 @@ impl App {
 
         let body: Element<'static, Message> = match self.settings_section {
             Section::Accounts => self.paper.account_manager(),
+            Section::History => self.history_settings_view(compact),
             Section::General => column![
                 group(
                     "外观显示",
@@ -709,7 +714,11 @@ impl App {
             .size(18)
             .color(th::text())]
         .align_y(Alignment::Center);
-        if self.settings_section == Section::System {
+        if self.settings_section == Section::History {
+            section_title = section_title
+                .push(horizontal_space())
+                .push(self.history_action());
+        } else if self.settings_section == Section::System {
             section_title = section_title
                 .push(horizontal_space())
                 .push(connection_check(self));

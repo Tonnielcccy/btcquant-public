@@ -79,6 +79,8 @@ pub enum CandleSource {
     Ws,
     Rest,
     RestRepair,
+    /// 按用户指定区间获取，不扩展持续采集的自动修复范围。
+    Download,
 }
 
 impl CandleSource {
@@ -87,6 +89,7 @@ impl CandleSource {
             Self::Ws => "ws",
             Self::Rest => "rest",
             Self::RestRepair => "rest_repair",
+            Self::Download => "download",
         }
     }
 }

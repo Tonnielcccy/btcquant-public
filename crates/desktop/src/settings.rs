@@ -240,6 +240,7 @@ fn path() -> PathBuf {
 
 #[path = "settings_view.rs"]
 mod view;
+pub(crate) use view::{group, setting};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Section {
@@ -247,16 +248,18 @@ pub enum Section {
     General,
     Accounts,
     Chart,
+    History,
     Workspace,
     Storage,
     System,
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Accounts,
         Self::Chart,
+        Self::History,
         Self::Workspace,
         Self::Storage,
         Self::System,
@@ -265,6 +268,7 @@ impl Section {
         match self {
             Self::General => "通用",
             Self::Chart => "行情图表",
+            Self::History => "历史数据",
             Self::Accounts => "账户管理",
             Self::Workspace => "研究与运行",
             Self::Storage => "存储与备份",
@@ -476,10 +480,15 @@ impl App {
                     let _ = self.paper.update(crate::paper::Msg::CloseOkx);
                 }
                 self.settings_section = section;
-                return iced::widget::scrollable::scroll_to(
+                let scroll = iced::widget::scrollable::scroll_to(
                     iced::widget::scrollable::Id::new("settings-content"),
                     iced::widget::scrollable::AbsoluteOffset::default(),
                 );
+                return if section == Section::History {
+                    Task::batch([scroll, self.open_history_settings()])
+                } else {
+                    scroll
+                };
             }
             Msg::Close => {
                 let _ = self.paper.update(crate::paper::Msg::CloseOkx);

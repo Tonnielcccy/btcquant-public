@@ -38,23 +38,40 @@ pub struct RepairStats {
 }
 
 /// 从真实闭合分钟序列扫描，而不是依赖可能漏记的 data_gap 或最近一次下载。
-async fn missing_ranges(
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Series {
+    Trades,
+    DownloadedTrades,
+    Marks,
+}
+
+pub(crate) async fn missing_ranges(
     pool: &PgPool,
     inst: &str,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
+    series: Series,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
-    Ok(sqlx::query_as(
+    let source = match series {
+        Series::Trades | Series::DownloadedTrades => "market.candle_1m",
+        Series::Marks => "market.mark_candle_1m",
+    };
+    let filter = if series == Series::DownloadedTrades {
+        " AND source='download'"
+    } else {
+        ""
+    };
+    Ok(sqlx::query_as(&format!(
         "WITH ordered AS (
            SELECT ts, lag(ts, 1, $2::timestamptz - interval '1 minute') OVER (ORDER BY ts) AS prev
            FROM (
-             SELECT ts FROM market.candle_1m
-              WHERE inst_id=$1 AND ts >= $2 AND ts < $3 AND is_closed
+             SELECT ts FROM {source}
+              WHERE inst_id=$1 AND ts >= $2 AND ts < $3 AND is_closed{filter}
              UNION ALL SELECT $3::timestamptz
            ) closed_and_end
          ) SELECT prev + interval '1 minute', ts FROM ordered
             WHERE ts > prev + interval '1 minute' ORDER BY ts",
-    )
+    ))
     .bind(inst)
     .bind(start)
     .bind(end)
@@ -62,7 +79,7 @@ async fn missing_ranges(
     .await?)
 }
 
-fn repair_page(
+pub(crate) fn repair_page(
     batch: Vec<Candle>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -85,7 +102,12 @@ fn repair_page(
 
 /// 定向补全库内缺失/过期未收盘分钟，并补到启动前最近的稳定闭合分钟。
 /// 每页落库，失败返回错误且保留已完成部分；绝不插值、强改 confirm 或虚报修复。
-pub async fn repair_gaps(rest: &OkxRest, pool: &PgPool, inst: &str) -> Result<RepairStats> {
+pub async fn repair_gaps(
+    rest: &OkxRest,
+    pool: &PgPool,
+    inst: &str,
+    automatic: bool,
+) -> Result<RepairStats> {
     // 事务只持有维护锁；逐页写入独立提交，进程中断仍能续补。
     let mut maintenance = pool.begin().await?;
     let locked: bool = sqlx::query_scalar(
@@ -104,10 +126,11 @@ pub async fn repair_gaps(rest: &OkxRest, pool: &PgPool, inst: &str) -> Result<Re
         - ChronoDuration::minutes(1);
     let (start, aligned): (Option<DateTime<Utc>>, bool) = sqlx::query_as(
         "SELECT min(ts), coalesce(bool_and(extract(epoch FROM ts)::bigint % 60 = 0), true)
-         FROM market.candle_1m WHERE inst_id=$1 AND ts < $2",
+         FROM market.candle_1m WHERE inst_id=$1 AND ts < $2 AND (NOT $3 OR source <> 'download')",
     )
     .bind(inst)
     .bind(end)
+    .bind(automatic)
     .fetch_one(pool)
     .await?;
     if !aligned {
@@ -128,7 +151,7 @@ pub async fn repair_gaps(rest: &OkxRest, pool: &PgPool, inst: &str) -> Result<Re
     let Some(start) = start else {
         return Ok(stats);
     };
-    let gaps = missing_ranges(pool, inst, start, end).await?;
+    let gaps = missing_ranges(pool, inst, start, end, Series::Trades).await?;
     stats.missing_before = gaps.iter().map(|(a, b)| (*b - *a).num_minutes()).sum();
     for (gap_start, gap_end) in gaps {
         let missing = (gap_end - gap_start).num_minutes();
@@ -165,7 +188,7 @@ pub async fn repair_gaps(rest: &OkxRest, pool: &PgPool, inst: &str) -> Result<Re
         }
         info!(%inst, %gap_start, %gap_end, written=stats.rows_written, "缺口下载已落库");
     }
-    stats.remaining = missing_ranges(pool, inst, start, end)
+    stats.remaining = missing_ranges(pool, inst, start, end, Series::Trades)
         .await?
         .iter()
         .map(|(a, b)| (*b - *a).num_minutes())

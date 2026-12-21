@@ -43,7 +43,7 @@ impl DailyCache {
     ) -> Result<Vec<Candle>, sqlx::Error> {
         // 非零点 end 可能截断某一天，直接按分钟聚合以严格遵守 ts < end。
         if end.is_some_and(|t| t.timestamp().rem_euclid(86400) != 0) {
-            return query_period(&self.pool, inst, period, limit, end, None).await;
+            return query_period(&self.pool, inst, period, limit, end, None, false).await;
         }
         let entry = self
             .entries
@@ -59,7 +59,7 @@ impl DailyCache {
         {
             let start = state.bars.last().map(|b| b.ts - chrono::Duration::days(1));
             let updated =
-                query_period(&self.pool, inst, Timeframe::D1, 36_500, None, start).await?;
+                query_period(&self.pool, inst, Timeframe::D1, 36_500, None, start, false).await?;
             merge(&mut state.bars, updated);
             state.refreshed = Some(Instant::now());
         }
@@ -89,7 +89,13 @@ pub(crate) async fn query_period(
     limit: i64,
     end: Option<DateTime<Utc>>,
     start: Option<DateTime<Utc>>,
+    downloaded_only: bool,
 ) -> Result<Vec<Candle>, sqlx::Error> {
+    let download_filter = if downloaded_only {
+        "AND source='download' AND is_closed"
+    } else {
+        ""
+    };
     let (bucket, interval) = bucket_sql(period);
     let start_filter = if start.is_some() { "AND ts >= $4" } else { "" };
     let sql = format!("WITH grouped AS (
@@ -100,7 +106,7 @@ pub(crate) async fn query_period(
                sum(vol) AS vol, count(*) AS n, bool_and(is_closed) AS closed
           FROM market.candle_1m
          WHERE inst_id = $1 AND ts < COALESCE($2::timestamptz, 'infinity'::timestamptz)
-           {start_filter}
+           {start_filter} {download_filter}
          GROUP BY bucket ORDER BY bucket DESC LIMIT $3
     )
     SELECT g.bucket, g.first_open, g.high, g.low, g.last_close, g.vol,

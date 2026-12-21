@@ -14,16 +14,25 @@ use iced::widget::{
 use iced::{Alignment, Border, Element, Fill, Length, Task};
 
 use crate::client::SymbolDto;
-use crate::model::{Inst, LoadState};
+use crate::model::{Inst, LoadState, Page};
+use crate::settings::Section;
 use crate::{motion, theme as th, ui, App, Message};
 
 /// 搜索框 id：打开面板时要把焦点抢过来，否则用户得先点一下输入框。
 pub const INPUT_ID: &str = "symbol-search";
 const LIST_ID: &str = "symbol-results";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Market,
+    History,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     pub open: bool,
+    target: Target,
     pub query: String,
     pub hits: Vec<SymbolDto>,
     pub load: LoadState,
@@ -50,6 +59,14 @@ pub enum Msg {
 }
 
 impl App {
+    fn symbol_target(&self) -> Target {
+        if self.page == Page::Settings && self.settings_section == Section::History {
+            Target::History
+        } else {
+            Target::Market
+        }
+    }
+
     pub(crate) fn update_symbol(&mut self, msg: Msg) -> Task<Message> {
         match msg {
             Msg::Open => {
@@ -58,6 +75,7 @@ impl App {
                 if self.symbol.open {
                     return Task::none();
                 }
+                self.symbol.target = self.symbol_target();
                 self.symbol.open = true;
                 self.symbol.cursor = 0;
                 self.symbol.query.clear();
@@ -168,6 +186,14 @@ impl App {
                 let Some(hit) = self.symbol.hits.get(index).cloned() else {
                     return Task::none();
                 };
+                self.symbol.open = false;
+                if self.symbol.target != self.symbol_target() {
+                    return Task::none();
+                }
+                if self.symbol.target == Target::History {
+                    // 指定下载品种时不变更图表、订阅或采集状态。
+                    return self.update_download(crate::download::Msg::Instrument(hit.inst_id));
+                }
                 let inst = Inst::new(&hit.inst_id);
                 crate::log_line(&format!(
                     "标的切换 → {}（{}，{}）",
@@ -175,7 +201,6 @@ impl App {
                     hit.pair(),
                     hit.kind_label()
                 ));
-                self.symbol.open = false;
                 let task = self.switch_inst(inst);
                 self.collected = hit.collected;
                 self.apply_tick_size(hit.tick_sz.as_deref());
@@ -231,8 +256,13 @@ impl App {
 
     /// 搜索面板本身（含压暗背景）。
     pub(crate) fn symbol_view(&self) -> Element<'_, Message> {
+        let history = self.symbol.target == Target::History;
         let input = text_input(
-            "搜标的：BTC、ETH-USDT、XAU、SOL-USDT-SWAP…",
+            if history {
+                "搜索品种，如 ETH、BTC、XAU"
+            } else {
+                "搜标的：BTC、ETH-USDT、XAU、SOL-USDT-SWAP…"
+            },
             &self.symbol.query,
         )
         .id(text_input::Id::new(INPUT_ID))
@@ -276,9 +306,15 @@ impl App {
             ));
         }
 
-        let body = iced::widget::column![
+        let mut body = iced::widget::column![
             row![
-                text("切换标的").size(15).color(th::text()),
+                text(if history {
+                    "选择交易品种"
+                } else {
+                    "切换标的"
+                })
+                .size(15)
+                .color(th::text()),
                 horizontal_space(),
                 motion::button(text("关闭").size(11), motion::Tone::Ghost)
                     .on_press(Message::Symbol(Msg::Close)),
@@ -289,17 +325,22 @@ impl App {
             container(
                 ui::vertical_scroll(list)
                     .id(scrollable::Id::new(LIST_ID))
-                    .height(Length::Fixed(320.0))
+                    .height(Length::Fixed(
+                        (self.window_size.height - 212.0).clamp(96.0, 320.0)
+                    ))
             )
             .width(Fill),
-            row![text("↑↓ 选择 · Enter 切换 · Esc 关闭")
-                .size(10)
-                .color(th::dim())]
-            .width(Fill)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(10)
-        .width(Length::Fixed(
+        ];
+        if !history {
+            body = body.push(
+                row![text("↑↓ 选择 · Enter 切换 · Esc 关闭")
+                    .size(10)
+                    .color(th::dim())]
+                .width(Fill)
+                .align_y(Alignment::Center),
+            );
+        }
+        let body = body.spacing(10).width(Length::Fixed(
             (self.window_size.width - 80.0).clamp(280.0, 560.0),
         ));
 
@@ -335,7 +376,7 @@ impl App {
 
         iced::widget::stack![
             backdrop,
-            container(panel)
+            container(opaque(panel))
                 .padding(24)
                 .center_x(Fill)
                 .center_y(Fill)
@@ -355,27 +396,39 @@ impl App {
             text("停牌").size(10).color(th::down()).into()
         };
 
-        let content = row![
-            text(hit.pair())
-                .size(13)
-                .width(Length::Fixed(120.0))
-                .color(if selected { th::accent() } else { th::text() }),
-            text(hit.inst_id.clone()).size(10).color(th::dim()),
-            horizontal_space(),
-            text(match hit.collected {
-                Some(true) => "已采集",
-                Some(false) => "临时行情",
-                None => "",
-            })
-            .size(10)
-            .color(if hit.collected == Some(false) {
-                th::warn()
-            } else {
-                th::dim()
-            }),
-            badge,
-            text(hit.kind_label()).size(10).color(th::dim()),
-        ]
+        let content = if self.symbol.target == Target::History {
+            row![
+                text(hit.pair()).size(13).width(Fill).color(if selected {
+                    th::accent()
+                } else {
+                    th::text()
+                }),
+                badge,
+                text(hit.kind_label()).size(13).color(th::dim()),
+            ]
+        } else {
+            row![
+                text(hit.pair())
+                    .size(13)
+                    .width(Length::Fixed(120.0))
+                    .color(if selected { th::accent() } else { th::text() }),
+                text(hit.inst_id.clone()).size(10).color(th::dim()),
+                horizontal_space(),
+                text(match hit.collected {
+                    Some(true) => "已采集",
+                    Some(false) => "临时行情",
+                    None => "",
+                })
+                .size(10)
+                .color(if hit.collected == Some(false) {
+                    th::warn()
+                } else {
+                    th::dim()
+                }),
+                badge,
+                text(hit.kind_label()).size(10).color(th::dim()),
+            ]
+        }
         .spacing(10)
         .align_y(Alignment::Center);
 

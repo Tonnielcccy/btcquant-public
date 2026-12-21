@@ -6,6 +6,7 @@
 mod api;
 mod backfill;
 mod candle_cache;
+mod download;
 mod exchange_clock;
 mod hub;
 mod lifecycle;
@@ -100,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--repair-marks") {
         let rest = Arc::new(OkxRest::new(&cfg.okx_rest_base)?);
         for inst in &cfg.instruments {
-            mark_history::repair(Arc::clone(&rest), &pool, inst).await?;
+            mark_history::repair(Arc::clone(&rest), &pool, inst, false).await?;
         }
         return Ok(());
     }
@@ -110,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
         let rest = OkxRest::new(&cfg.okx_rest_base)?;
         let mut errors = Vec::new();
         for inst in &cfg.instruments {
-            match backfill::repair_gaps(&rest, &pool, inst).await {
+            match backfill::repair_gaps(&rest, &pool, inst, false).await {
                 Ok(stats) => println!("{}", serde_json::to_string(&stats)?),
                 Err(error) => {
                     error!(%inst, %error, "缺口修复失败");
@@ -137,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.instruments.clone(),
     ));
 
+    hub.restore_downloads().await?;
     let mut background = tokio::task::JoinSet::new();
     let mut producers = tokio::task::JoinSet::new();
 

@@ -1,7 +1,7 @@
 //! 行情请求、图表缓存与本地连接状态。入口只负责消息路由。
 use super::{
-    client, log_line, paper, service, App, Bar, CandlesResp, Inst, LiveEvent, LoadState, Message,
-    base, Page, StatusDto, Timeframe, ViewState, BAR_LIMIT, MAX_BARS,
+    base, client, log_line, paper, service, App, Bar, CandlesResp, Inst, LiveEvent, LoadState,
+    Message, Page, StatusDto, Timeframe, ViewState, BAR_LIMIT, MAX_BARS,
 };
 use iced::Task;
 use std::{
@@ -358,17 +358,50 @@ impl App {
                     self.bars.is_empty() && matches!(self.load, LoadState::Ready),
                     |v| v != "ready",
                 );
+        let completed = s
+            .download
+            .as_ref()
+            .filter(|p| !p.active() && p.written > 0)
+            .filter(|p| {
+                self.status
+                    .as_ref()
+                    .and_then(|old| old.download.as_ref())
+                    .map_or(true, |old| old.id != p.id || old.active())
+            })
+            .map(|p| p.inst.clone());
+        if let Some(inst) = &completed {
+            self.market
+                .chart_snapshots
+                .retain(|(i, _, _)| i.id() != inst);
+        }
+        let refresh_ranges = self.page == Page::Settings
+            && self.settings_section == crate::settings::Section::History
+            && self.downloads.show_ranges
+            && (self.status.is_none()
+                || completed.is_some()
+                || history_finished
+                || (self
+                    .status
+                    .as_ref()
+                    .and_then(|old| old.download.as_ref())
+                    .is_some_and(|p| p.active())
+                    && s.download.as_ref().is_some_and(|p| !p.active())));
         self.status = Some(s);
-        if history_finished {
+        let ranges = if refresh_ranges {
+            self.downloads.refresh()
+        } else {
+            Task::none()
+        };
+        if history_finished || completed.as_deref() == Some(self.inst.id()) {
             // 同步前读到的短历史或空图需要重新拉取，保留用户已经拖到的视口。
             self.can_load_more = true;
-            return self.request_bars();
+            return Task::batch([ranges, self.request_bars()]);
         }
         if recovered {
             self.load = LoadState::Loading;
-            self.request_bars()
+            Task::batch([ranges, self.request_bars()])
         } else {
-            Task::none()
+            ranges
         }
     }
     pub(super) fn status_failed(&mut self, e: String) -> Task<Message> {
