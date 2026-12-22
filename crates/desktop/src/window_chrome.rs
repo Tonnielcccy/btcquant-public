@@ -14,13 +14,27 @@ pub fn window_icon() -> iced::window::Icon {
     iced::window::icon::from_file_data(LOGO, None).expect("embedded BTCQuant PNG")
 }
 
-fn logo() -> Element<'static, Message> {
+fn logo_button(nav_collapsed: bool) -> Element<'static, Message> {
     // Reuse one texture across title bar redraws.
     static HANDLE: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
     let handle = HANDLE.get_or_init(|| image::Handle::from_bytes(LOGO));
-    container(image(handle.clone()).width(24).height(24))
-        .padding(iced::Padding::ZERO.left(10))
-        .into()
+    let button = motion::button(
+        container(image(handle.clone()).width(24).height(24))
+            .center_x(Fill)
+            .center_y(Fill),
+        Tone::Ghost,
+    )
+    .width(th::NAV_W_COLLAPSED)
+    .height(th::TITLEBAR_H)
+    .padding(0)
+    .radius(0.0)
+    .on_press(Message::ToggleNav);
+    let label = if nav_collapsed {
+        "展开侧栏"
+    } else {
+        "收起侧栏"
+    };
+    tooltip(button, text(label).size(10), tooltip::Position::Bottom).into()
 }
 
 /// 无系统标题栏时保留 Windows 原生边缘缩放。
@@ -134,7 +148,11 @@ fn control(glyph: Glyph, action: Action, label: &'static str) -> Element<'static
     tooltip(button, text(label).size(10), tooltip::Position::Bottom).into()
 }
 
-pub fn view<'a>(maximized: bool, heading: Option<Element<'a, Message>>) -> Element<'a, Message> {
+pub fn view<'a>(
+    maximized: bool,
+    nav_collapsed: bool,
+    heading: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
     let drag = mouse_area(
         container(heading.unwrap_or_else(|| horizontal_space().into()))
             .padding([0, 10])
@@ -143,21 +161,9 @@ pub fn view<'a>(maximized: bool, heading: Option<Element<'a, Message>>) -> Eleme
             .align_y(Alignment::Center),
     )
     .on_press(Message::Window(Action::Drag));
-    let navigation: Element<Message> = motion::button(
-        container(icon(Glyph::Menu, th::text()))
-            .center_x(Fill)
-            .center_y(Fill),
-        Tone::Ghost,
-    )
-    .width(40)
-    .height(th::TITLEBAR_H)
-    .radius(0.0)
-    .on_press(Message::ToggleNav)
-    .into();
     container(
         row![
-            logo(),
-            navigation,
+            logo_button(nav_collapsed),
             drag,
             control(Glyph::Minimize, Action::Minimize, "最小化"),
             control(

@@ -20,12 +20,8 @@ pub enum Glyph {
     Backtest,
     /// 模拟：实验烧瓶
     Paper,
-    /// 数据中心：数据库圆柱
-    Data,
     /// 设置：调节滑杆
     Settings,
-    /// 折叠/展开导航：三条横线
-    Menu,
     ChevronDown,
     ChevronUp,
     Calendar,
@@ -326,34 +322,12 @@ impl<M> Program<M> for Icon {
                 );
                 frame.stroke(&Path::line(p(7.0, 15.0), p(17.0, 15.0)), stroke);
             }
-            // 数据库圆柱
-            Glyph::Data => {
-                let cylinder = Path::new(|b| {
-                    b.move_to(p(4.0, 6.0));
-                    b.bezier_curve_to(p(4.0, 2.0), p(20.0, 2.0), p(20.0, 6.0));
-                    b.line_to(p(20.0, 18.0));
-                    b.bezier_curve_to(p(20.0, 22.0), p(4.0, 22.0), p(4.0, 18.0));
-                    b.close();
-                    for y in [6.0, 12.0] {
-                        b.move_to(p(4.0, y));
-                        b.bezier_curve_to(p(4.0, y + 4.0), p(20.0, y + 4.0), p(20.0, y));
-                    }
-                });
-                frame.stroke(&cylinder, stroke);
-            }
             // 设置：三条调节滑杆。
             Glyph::Settings => {
                 for (y, x) in [(6.0, 8.0), (12.0, 16.0), (18.0, 10.0)] {
                     frame.stroke(&Path::line(p(3.0, y), p(x - 2.5, y)), stroke);
                     frame.stroke(&Path::line(p(x + 2.5, y), p(21.0, y)), stroke);
                     frame.stroke(&Path::circle(p(x, y), 2.5 * s), stroke);
-                }
-            }
-            // 三条横线
-            Glyph::Menu => {
-                for y in [7.0, 12.0, 17.0] {
-                    let line = Path::line(p(5.0, y), p(19.0, y));
-                    frame.stroke(&line, stroke);
                 }
             }
             Glyph::Minimize => frame.stroke(&Path::line(p(5.0, 13.0), p(19.0, 13.0)), thin),
@@ -399,12 +373,10 @@ mod tests {
             Glyph::Research,
             Glyph::Backtest,
             Glyph::Paper,
-            Glyph::Data,
             Glyph::Calendar,
             Glyph::ChevronLeft,
             Glyph::ChevronRight,
             Glyph::Settings,
-            Glyph::Menu,
             Glyph::Minimize,
             Glyph::Maximize,
             Glyph::Restore,
@@ -413,7 +385,7 @@ mod tests {
             Glyph::Import,
             Glyph::Folder,
         ];
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 15);
         for (index, glyph) in all.iter().enumerate() {
             assert!(!all[..index].contains(glyph));
         }

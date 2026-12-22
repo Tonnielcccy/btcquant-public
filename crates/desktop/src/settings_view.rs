@@ -258,18 +258,6 @@ fn status(label: &str, color: iced::Color) -> Element<'static, Message> {
     .into()
 }
 
-fn section_glyph(section: Section) -> Glyph {
-    match section {
-        Section::General => Glyph::Settings,
-        Section::Chart => Glyph::Candles,
-        Section::Workspace => Glyph::Research,
-        Section::Storage => Glyph::Folder,
-        Section::Accounts => Glyph::Paper,
-        Section::History => Glyph::Data,
-        Section::System => Glyph::Log,
-    }
-}
-
 fn connection_check(app: &App) -> Element<'static, Message> {
     let checking =
         app.market.service_starting || (app.market.status_loading && app.status.is_some());
@@ -298,8 +286,8 @@ impl App {
             28.0
         };
         let panel_width = (self.window_size.width - 2.0 * margin).min(920.0);
-        let icons_only = panel_width < 700.0;
-        let nav_width = if icons_only { 62.0 } else { 176.0 };
+        let narrow = panel_width < 700.0;
+        let nav_width = if narrow { 112.0 } else { 144.0 };
         let padding = if panel_width < 800.0 { 18.0 } else { 24.0 };
         let compact = panel_width - nav_width - 2.0 * padding < 480.0;
 
@@ -307,20 +295,11 @@ impl App {
         for section in Section::ALL {
             let selected = self.settings_section == section;
             let color = if selected { th::text() } else { th::dim() };
-            let glyph = ui::glyph(
-                section_glyph(section),
-                16.0,
-                if selected { th::accent() } else { color },
-            );
-            let content: Element<Message> = if icons_only {
-                container(glyph).center_x(Fill).center_y(Fill).into()
-            } else {
-                row![glyph, text(section.label()).size(12)]
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .into()
-            };
-            let nav = button(content)
+            let label = text(section.label())
+                .size(12)
+                .height(Fill)
+                .align_y(Alignment::Center);
+            let nav = button(label)
                 .width(Fill)
                 .height(38)
                 .padding([8, 12])
@@ -340,19 +319,10 @@ impl App {
                     },
                     ..Default::default()
                 });
-            navigation = navigation.push(if icons_only {
-                tooltip(
-                    nav,
-                    text(section.label()).size(12),
-                    tooltip::Position::Right,
-                )
-                .into()
-            } else {
-                Element::from(nav)
-            });
+            navigation = navigation.push(nav);
         }
         let navigation = container(scrollable(navigation).style(th::scrollable_style))
-            .padding([14, if icons_only { 8 } else { 12 }])
+            .padding([14, if narrow { 8 } else { 12 }])
             .width(nav_width)
             .height(Fill);
 

@@ -57,7 +57,7 @@ Windows 额外需要：WSL2 发行版、WebView2（桌面程序用），以及�
 - **Linux 后端包**　下载 `BTCQuant-backend-<版本>.tar`。在下载目录运行以下命令，将示例版本号替换为实际版本号。
 
 ```bash
-mkdir btcquant-backend && tar -xf BTCQuant-backend-0.1.0-rc6.tar -C btcquant-backend
+mkdir btcquant-backend && tar -xf BTCQuant-backend-0.1.0-rc7.tar -C btcquant-backend
 ```
 
 Linux 后端包解开后，`btcq`、`compose.yaml`、`images.tar`、`VERSION`、`manifest.json` 都在**同一个目录**里，
@@ -174,13 +174,13 @@ docker build --network=host -f infra/Dockerfile.server -t btcq-server:local .
 # 正式发布包：镜像 + compose + btcq + 清单 + 校验
 .\env\release.ps1                    # dist/backend/、dist/BTCQuant-backend-<版本>.tar
 .\env\release.ps1 -Windows           # 另出 Windows 完整包和 BTCQuant-Setup.exe，校验文件留在本地
-.\env\release.ps1 -Version 0.1.0-rc6 -SkipBuild -Windows -OutDir .\dist\repack  # 复用同版本后端镜像，重建桌面端和归档
+.\env\release.ps1 -Version 0.1.0-rc7 -SkipBuild -Windows -OutDir .\dist\repack  # 复用同版本后端镜像，重建桌面端和归档
 ```
 
 从本地构建产物单独生成向导时，请保留构建脚本生成的 `.tar.sha256`。归档和校验文件放在同一目录后，在 Windows x64 上执行下方命令。构建脚本使用系统 .NET Framework 4.8 编译器和 WPF，已有输出会被保留。生成的 EXE 未自动签名，如需签名请在发布前完成并重新生成外部摘要。
 
 ```powershell
-.\env\build-setup.ps1 -Archive .\dist\BTCQuant-windows-0.1.0-rc6.tar -OutDir .\dist\installer
+.\env\build-setup.ps1 -Archive .\dist\BTCQuant-windows-0.1.0-rc7.tar -OutDir .\dist\installer
 ```
 
 构建要访问 crates.io 与 Debian 源，所以用 `--network=host`：BuildKit 默认给每个构建步骤

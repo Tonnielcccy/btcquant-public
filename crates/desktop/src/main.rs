@@ -5,6 +5,8 @@
 //!
 //! 数据全部来自本地 Rust 服务（`127.0.0.1:8788`），桌面端不直连 OKX。
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod backtest;
 mod catalog;
 mod chart;
@@ -1505,7 +1507,11 @@ impl App {
         let body = catalog::delete_layer(body, self.delete_prompt.as_ref());
         let body = catalog::processing_layer(body, self.deleting());
         column![
-            window_chrome::view(self.window_maximized, Some(self.workspace_heading())),
+            window_chrome::view(
+                self.window_maximized,
+                self.nav_collapsed,
+                Some(self.workspace_heading()),
+            ),
             body
         ]
         .width(Fill)
@@ -2043,7 +2049,13 @@ async fn execute_python(src: String) -> PyOutput {
             };
         }
 
-        let out = Command::new(&py)
+        let mut command = Command::new(&py);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let out = command
             .arg(&script)
             .current_dir(&run_dir)
             .env("PYTHONIOENCODING", "utf-8")
@@ -2121,13 +2133,54 @@ fn arg_value(flag: &str) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // 命令行模式只复用已有终端，保留调用方设置的文件和管道重定向。
+    unsafe {
+        if [
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+        ]
+        .iter()
+        .all(|h| h.is_null() || *h == INVALID_HANDLE_VALUE)
+        {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> iced::Result {
+    let prepare_data = std::env::args().any(|arg| arg == "--prepare-data");
+    let script = arg_value("--run-script");
+    let backtest = arg_value("--run-backtest");
+    let python = arg_value("--run-python");
+    #[cfg(windows)]
+    let cli = prepare_data || script.is_some() || backtest.is_some() || python.is_some();
+    #[cfg(windows)]
+    if cli {
+        attach_parent_console();
+    }
+
     // 从安装目录直接启动时也要连接安装时选择的实例。在启动线程前读入。
     if let Err(error) = service::load_installation() {
-        eprintln!("无法读取安装配置，请重新运行 install.ps1：{error}");
+        let message = format!("无法读取安装配置，请重新运行 install.ps1：{error}");
+        eprintln!("{message}");
+        #[cfg(windows)]
+        if !cli {
+            rfd::MessageDialog::new()
+                .set_title("BTCQuant")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(message)
+                .show();
+        }
         std::process::exit(2);
     }
-    if std::env::args().any(|arg| arg == "--prepare-data") {
+    if prepare_data {
         match data::prepare() {
             Ok(()) => {
                 println!("{}", data::root().display());
@@ -2139,7 +2192,7 @@ fn main() -> iced::Result {
             }
         }
     }
-    if let Some(path) = arg_value("--run-script") {
+    if let Some(path) = script {
         let path = std::path::absolute(path).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(2)
@@ -2164,7 +2217,7 @@ fn main() -> iced::Result {
         }
     }
     // 与界面共用任务入口，方便验证内置 Python、HTTP 数据源和报告解析。
-    if let Some(path) = arg_value("--run-backtest") {
+    if let Some(path) = backtest {
         let request = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -2189,7 +2242,7 @@ fn main() -> iced::Result {
     }
     // 无窗口模式：用**完全相同的**代码路径跑一段 Python。
     // 有了它，"研究中心能不能跑代码"可以自动化验证，不必靠人点按钮。
-    if let Some(path) = arg_value("--run-python") {
+    if let Some(path) = python {
         let src = std::fs::read_to_string(&path).unwrap_or_else(|e| {
             eprintln!("读不到 {path}：{e}");
             std::process::exit(2);
