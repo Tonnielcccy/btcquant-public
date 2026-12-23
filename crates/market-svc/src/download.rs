@@ -1,4 +1,4 @@
-//! User-requested history. One job per service, resumable from committed closed minutes.
+//! A single sequential download/repair queue. Resume from committed closed minutes.
 use crate::{
     api::AppState,
     backfill::{missing_ranges, repair_page, Series},
@@ -23,20 +23,24 @@ struct Request {
     end: i64,
 }
 
+fn validate_inst(inst: &str) -> Result<(), &'static str> {
+    let pair = inst.strip_suffix("-SWAP").unwrap_or(inst);
+    let mut parts = pair.split('-');
+    if inst.len() > 64
+        || parts.clone().count() != 2
+        || !parts.all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+    {
+        return Err("请输入现货或永续品种，例如 BTC-USDT 或 BTC-USDT-SWAP");
+    }
+    Ok(())
+}
 impl Request {
     fn validate(&self, now: i64) -> Result<(), &'static str> {
-        let pair = self.inst.strip_suffix("-SWAP").unwrap_or(&self.inst);
-        let mut parts = pair.split('-');
-        if self.inst.len() > 64
-            || parts.clone().count() != 2
-            || !parts.all(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            })
-        {
-            return Err("请输入现货或永续品种，例如 BTC-USDT 或 BTC-USDT-SWAP");
-        }
+        validate_inst(&self.inst)?;
         if self.start < 1483228800
             || self.end > now
             || self.start >= self.end
@@ -49,9 +53,50 @@ impl Request {
     }
 }
 
+#[derive(Deserialize)]
+struct Batch {
+    insts: Vec<String>,
+    start: i64,
+    end: i64,
+    #[serde(default)]
+    repair: bool,
+}
+
+impl Batch {
+    fn requests(self, now: i64) -> Result<Vec<Request>, Failure> {
+        if self.insts.is_empty() || self.insts.len() > 50 {
+            return Err(invalid("每批请选择 1 至 50 个品种"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        self.insts
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .map(|inst| {
+                let req = Request {
+                    inst,
+                    start: self.start,
+                    end: self.end,
+                };
+                req.validate(now).map_err(invalid)?;
+                Ok(req)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Item {
+    inst: String,
+    state: &'static str,
+    written: i64,
+    message: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Progress {
     id: i64,
+    items: Vec<Item>,
+    repair: bool,
     #[serde(flatten)]
     request: Request,
     state: &'static str,
@@ -85,7 +130,18 @@ impl Downloads {
         }
     }
 
-    fn begin(&self, request: Request) -> Result<(Progress, oneshot::Receiver<()>), Failure> {
+    pub fn involves(&self, inst: &str) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|job| {
+            matches!(job.progress.state, "running" | "cancelling")
+                && job.progress.items.iter().any(|i| i.inst == inst)
+        })
+    }
+
+    fn begin(
+        &self,
+        requests: &[Request],
+        repair: bool,
+    ) -> Result<(Progress, oneshot::Receiver<()>), Failure> {
         let mut slot = self.0.lock().unwrap();
         if slot
             .as_ref()
@@ -97,8 +153,20 @@ impl Downloads {
         let id = Utc::now()
             .timestamp_millis()
             .max(slot.as_ref().map_or(1, |j| j.progress.id + 1));
+        let request = requests[0].clone();
         let progress = Progress {
             id,
+            repair,
+            items: requests
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Item {
+                    inst: r.inst.clone(),
+                    state: if i == 0 { "running" } else { "queued" },
+                    written: 0,
+                    message: String::new(),
+                })
+                .collect(),
             total: (request.end - request.start) / 60,
             request,
             state: "running",
@@ -129,6 +197,20 @@ impl Downloads {
 }
 
 type Failure = (StatusCode, Json<serde_json::Value>);
+fn invalid(message: &str) -> Failure {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error":message})),
+    )
+}
+fn database_error(error: sqlx::Error) -> Failure {
+    tracing::warn!(%error,"数据管理查询失败");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error":"读取本地数据失败"})),
+    )
+}
+
 fn conflict(message: &str) -> Failure {
     (
         StatusCode::CONFLICT,
@@ -141,6 +223,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/history/ranges", get(ranges))
         .route("/api/history/download", post(start))
         .route("/api/history/cancel", post(cancel))
+        .route("/api/history/batch", post(batch))
+        .route("/api/history/gaps", post(gaps))
+        .route("/api/collection", post(collection))
 }
 
 // Only scan the timeline on demand. A recent temporary quote must not extend an old download.
@@ -152,19 +237,16 @@ struct Interval {
 }
 
 async fn ranges(State(st): State<AppState>) -> Result<Json<Vec<Interval>>, Failure> {
-    let tracked: Vec<String> = st.link.history.snapshot().into_keys().collect();
+    let tracked: Vec<String> = st.hub.collection_ids(true);
     let rows: Vec<(String,i64,i64)> = sqlx::query_as(
         "WITH minutes AS (
             SELECT inst_id,ts, ts - row_number() OVER (PARTITION BY inst_id ORDER BY ts) * interval '1 minute' AS grp
-            FROM market.candle_1m
+            FROM market.saved_candle_1m
             WHERE is_closed AND (inst_id = ANY($1) OR source='download')
         )
         SELECT inst_id, extract(epoch FROM min(ts))::bigint, extract(epoch FROM max(ts))::bigint + 60
         FROM minutes GROUP BY inst_id,grp ORDER BY max(ts) DESC,inst_id LIMIT 201")
-        .bind(tracked).fetch_all(&st.pool).await.map_err(|error| {
-            tracing::warn!(%error,"读取历史区间失败");
-            (StatusCode::INTERNAL_SERVER_ERROR,Json(serde_json::json!({"error":"无法读取历史区间"})))
-        })?;
+        .bind(tracked).fetch_all(&st.pool).await.map_err(database_error)?;
     Ok(Json(
         rows.into_iter()
             .map(|(inst, start, end)| Interval { inst, start, end })
@@ -184,44 +266,205 @@ async fn cancel(
     st.link.downloads.cancel(body.id)
 }
 
+#[derive(Deserialize)]
+struct Selection {
+    inst: String,
+    enabled: bool,
+}
+
+async fn collection(
+    State(st): State<AppState>,
+    Json(change): Json<Selection>,
+) -> Result<Json<crate::startup::Phases>, Failure> {
+    let Selection { inst, enabled } = change;
+    validate_inst(&inst).map_err(invalid)?;
+    let tx = st
+        .link
+        .collection
+        .as_ref()
+        .ok_or_else(|| conflict("持续采集服务不可用"))?;
+    if enabled && !st.hub.is_collected(&inst) {
+        if !st.hub.ensure_catalog().await {
+            return Err(conflict("品种目录不可用，请检查网络"));
+        }
+        let item = st
+            .hub
+            .instrument(&inst)
+            .await
+            .ok_or_else(|| invalid("未找到交易品种"))?;
+        if item.trade_status != "live" {
+            return Err(invalid("只能添加交易中的品种"));
+        }
+        store::upsert_instruments(&st.pool, &[item])
+            .await
+            .map_err(|e| {
+                tracing::warn!(%e,"写入采集品种失败");
+                conflict("无法保存产品信息")
+            })?;
+    }
+    let (reply, rx) = oneshot::channel();
+    tx.send(crate::startup::Change {
+        inst,
+        enabled,
+        reply,
+    })
+    .await
+    .map_err(|_| conflict("采集服务已停止"))?;
+    rx.await
+        .map_err(|_| conflict("采集服务已停止"))?
+        .map(Json)
+        .map_err(|e| conflict(&e))
+}
+
+#[derive(Serialize)]
+struct GapSummary {
+    inst: String,
+    series: &'static str,
+    missing: i64,
+    count: usize,
+    ranges: Vec<(i64, i64)>,
+}
+
+fn trade_series(st: &AppState, inst: &str) -> Series {
+    if st.hub.has_collected(inst) {
+        Series::Trades
+    } else {
+        Series::DownloadedTrades
+    }
+}
+
+async fn gaps(
+    State(st): State<AppState>,
+    Json(batch): Json<Batch>,
+) -> Result<Json<Vec<GapSummary>>, Failure> {
+    let requests = batch.requests(Utc::now().timestamp())?;
+    let mut result = Vec::new();
+    for req in requests {
+        let start = DateTime::from_timestamp(req.start, 0).unwrap();
+        let end = DateTime::from_timestamp(req.end, 0).unwrap();
+        for series in [trade_series(&st, &req.inst), Series::Marks] {
+            if series == Series::Marks && !req.inst.ends_with("-SWAP") {
+                continue;
+            }
+            let list = missing_ranges(&st.pool, &req.inst, start, end, series)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(%e,"读取分钟缺口失败");
+                    conflict("无法检查本地分钟数据")
+                })?;
+            result.push(GapSummary {
+                inst: req.inst.clone(),
+                series: if series == Series::Marks {
+                    "marks"
+                } else {
+                    "trades"
+                },
+                missing: list.iter().map(|(a, b)| (*b - *a).num_minutes()).sum(),
+                count: list.len(),
+                ranges: list
+                    .into_iter()
+                    .take(20)
+                    .map(|(a, b)| (a.timestamp(), b.timestamp()))
+                    .collect(),
+            });
+        }
+    }
+    Ok(Json(result))
+}
+
 async fn start(
     State(st): State<AppState>,
     Json(req): Json<Request>,
 ) -> Result<Json<Progress>, Failure> {
-    req.validate(Utc::now().timestamp()).map_err(|message| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error":message})),
-        )
-    })?;
+    req.validate(Utc::now().timestamp()).map_err(invalid)?;
     if let Some(reason) = st.link.history.unavailable(&req.inst) {
         return Err(conflict(&reason));
     }
-    let (progress, stop) = st.link.downloads.begin(req.clone())?;
+    enqueue(st, vec![req], false).await
+}
+
+async fn batch(
+    State(st): State<AppState>,
+    Json(batch): Json<Batch>,
+) -> Result<Json<Progress>, Failure> {
+    let repair = batch.repair;
+    enqueue(st, batch.requests(Utc::now().timestamp())?, repair).await
+}
+
+async fn enqueue(
+    st: AppState,
+    requests: Vec<Request>,
+    repair: bool,
+) -> Result<Json<Progress>, Failure> {
+    let (progress, mut stop) = {
+        let _lock = st.link.data_changes.lock().await;
+        st.link.downloads.begin(&requests, repair)?
+    };
     tokio::spawn(async move {
-        let result = tokio::select! {
-            biased;
-            _ = stop => None,
-            result = run(&st, &req) => Some(result),
-        };
-        st.hub.invalidate_history(&req.inst).await;
-        st.link.downloads.update(|p| {
-            let (state, message) = match result {
-                None => ("cancelled", "已取消，已保存的数据可继续使用".to_string()),
-                Some(Ok(message)) => ("done", message),
-                Some(Err(error)) => {
-                    tracing::warn!(inst=%req.inst,%error,"历史下载中断");
-                    ("failed", format!("{}。已保留下载进度，可重试", error))
-                }
+        for (index, req) in requests.iter().enumerate() {
+            let result = tokio::select! {
+                biased;
+                _ = &mut stop => None,
+                result = run(&st,req,repair) => Some(result),
             };
-            p.state = state;
-            p.message = message;
-        });
+            st.hub.invalidate_history(&req.inst).await;
+            let mut finished = false;
+            st.link.downloads.update(|p| {
+                let item = &mut p.items[index];
+                item.written = p.written;
+                let (state, message) = match result {
+                    None => ("cancelled", "已保留已写入的数据".to_owned()),
+                    Some(Ok(message)) => ("done", message),
+                    Some(Err(error)) => {
+                        tracing::warn!(inst=%req.inst,%error,"历史任务未完成");
+                        ("failed", error.to_string())
+                    }
+                };
+                item.state = state;
+                item.message = message.clone();
+                let cancel = p.state == "cancelling" || state == "cancelled";
+                if !cancel {
+                    if let Some(next) = requests.get(index + 1) {
+                        p.items[index + 1].state = "running";
+                        p.request = next.clone();
+                        p.stage = "核对品种";
+                        p.covered = 0;
+                        p.written = 0;
+                        return;
+                    }
+                }
+                finished = true;
+                for other in &mut p.items {
+                    if other.state == "queued" {
+                        other.state = "cancelled";
+                    }
+                }
+                let done = p.items.iter().filter(|i| i.state == "done").count();
+                p.state = if done == p.items.len() {
+                    "done"
+                } else if cancel {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                p.message = if p.items.len() == 1 {
+                    message
+                } else {
+                    format!("已完成 {done} / {} 个品种", p.items.len())
+                };
+            });
+            if finished {
+                break;
+            }
+        }
     });
     Ok(Json(progress))
 }
 
-async fn run(st: &AppState, req: &Request) -> anyhow::Result<String> {
+async fn run(st: &AppState, req: &Request, repair: bool) -> anyhow::Result<String> {
+    if let Some(reason) = st.link.history.unavailable(&req.inst) {
+        anyhow::bail!("{reason}");
+    }
     let inst = &req.inst;
     let start = DateTime::from_timestamp(req.start, 0).unwrap();
     let end = DateTime::from_timestamp(req.end, 0).unwrap();
@@ -242,16 +485,20 @@ async fn run(st: &AppState, req: &Request) -> anyhow::Result<String> {
         );
         store::upsert_instruments(&st.pool, &[item]).await?;
     }
-    let trades = if tracked {
-        Series::Trades
-    } else {
-        Series::DownloadedTrades
-    };
-    fill(st, inst, start, end, trades).await?;
+    let trades = trade_series(st, inst);
+    let trade_result = fill(st, inst, start, end, trades).await;
+    // 即使交易所只返回部分分钟，也要按实际覆盖情况关闭已经修好的缺口。
+    crate::backfill::close_repaired(&st.pool, inst, start, end, trades).await?;
     if !inst.ends_with("-SWAP") {
-        return Ok("所选区间的成交 K 线已核验，可用于回测".into());
+        trade_result?;
+        return Ok("成交 K 线已核验".into());
     }
-    fill(st, inst, start, end, Series::Marks).await?;
+    let mark_result = fill(st, inst, start, end, Series::Marks).await;
+    trade_result?;
+    mark_result?;
+    if repair {
+        return Ok("成交与标记 K 线已核验".into());
+    }
     st.link
         .downloads
         .update(|p| p.stage = "资金费率与保证金阶梯");
@@ -397,17 +644,118 @@ mod tests {
         }
     }
 
+    #[test]
+    fn batch_validates_before_queueing_and_deduplicates_in_order() {
+        let req = request();
+        let build = |insts: Vec<&str>| {
+            Batch {
+                insts: insts.into_iter().map(String::from).collect(),
+                start: req.start,
+                end: req.end,
+                repair: true,
+            }
+            .requests(req.end)
+        };
+        for bad in [vec![], vec!["BTC-USDT"; 51], vec!["BTC-USDT", "wrong"]] {
+            assert!(build(bad).is_err());
+        }
+        let items = build(vec!["ETH-USDT", "BTC-USDT", "ETH-USDT"]).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].inst, "ETH-USDT");
+        let jobs = Downloads::default();
+        let (progress, _) = jobs.begin(&items, true).unwrap();
+        assert!(jobs.involves("BTC-USDT"));
+        assert!(progress.repair);
+        assert_eq!(progress.items[1].state, "queued");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BTCQ_TEST_DATABASE_URL; creates a disposable database"]
+    async fn database_integration_management_gaps_and_stopped_history() {
+        let db = db::test_support::TestDatabase::create().await;
+        db::ensure_ready(&db.pool).await.unwrap();
+        let mut st = offline_state();
+        st.pool = db.pool.clone();
+        let req = request();
+        let inst = "ETH-USDT-SWAP";
+        sqlx::raw_sql("INSERT INTO market.instrument(inst_id,inst_type,base_ccy,quote_ccy,lot_sz,min_sz,tick_sz)
+            VALUES ('ETH-USDT-SWAP','SWAP','ETH','USDT',1,1,1);
+            INSERT INTO market.candle_1m(inst_id,ts,open,high,low,close,vol,is_closed,source)
+            VALUES ('ETH-USDT-SWAP',to_timestamp(1711929600),1,1,1,1,1,true,'ws'),
+                   ('ETH-USDT-SWAP',to_timestamp(1711929660),1,1,1,1,1,true,'download'),
+                   ('ETH-USDT-SWAP',to_timestamp(1711929720),1,1,1,1,1,false,'download'),
+                   ('ETH-USDT-SWAP',to_timestamp(1711929780),1,1,1,1,1,true,'download');
+            INSERT INTO market.mark_candle_1m(inst_id,ts,open,high,low,close,is_closed)
+            VALUES ('ETH-USDT-SWAP',to_timestamp(1711929720),1,1,1,1,true);
+            INSERT INTO market.data_gap(inst_id,timeframe,gap_start,gap_end,kind)
+            VALUES ('ETH-USDT-SWAP','1m',to_timestamp(1711929660),to_timestamp(1711929780),'missing');
+            UPDATE market.candle_1m SET ingested_at=to_timestamp(1711929660) WHERE source='ws';
+            INSERT INTO market.collection_preference VALUES ('ETH-USDT-SWAP',false,now()),('SOL-USDT',true,NULL);")
+            .execute(&db.pool).await.unwrap();
+        let mut active = vec![inst.to_owned(), "BTC-USDT".to_owned()];
+        let stopped = crate::startup::restore(&db.pool, &mut active)
+            .await
+            .unwrap();
+        assert_eq!(active, ["BTC-USDT", "SOL-USDT"]);
+        assert_eq!(stopped, [inst]);
+        st.hub.restore_stopped(stopped);
+        assert!(!st.hub.is_collected(inst));
+        assert!(st.hub.has_collected(inst));
+        let scan = || {
+            gaps(
+                State(st.clone()),
+                Json(Batch {
+                    insts: vec![inst.to_owned()],
+                    start: req.start,
+                    end: req.end,
+                    repair: false,
+                }),
+            )
+        };
+        let Json(rows) = scan().await.unwrap();
+        assert_eq!((rows[0].missing, rows[0].count), (3, 3));
+        assert_eq!(
+            rows[0].ranges,
+            [
+                (1711929600, 1711929660),
+                (1711929720, 1711929780),
+                (1711929840, 1711929900)
+            ]
+        );
+        assert_eq!(
+            (rows[1].series, rows[1].missing, rows[1].count),
+            ("marks", 4, 2)
+        );
+        let close = || {
+            crate::backfill::close_repaired(
+                &db.pool,
+                inst,
+                DateTime::from_timestamp(req.start, 0).unwrap(),
+                DateTime::from_timestamp(req.end, 0).unwrap(),
+                Series::Trades,
+            )
+        };
+        assert_eq!(close().await.unwrap(), 0);
+        sqlx::query("UPDATE market.candle_1m SET is_closed=true WHERE NOT is_closed")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(close().await.unwrap(), 1);
+        assert_eq!(scan().await.unwrap().0[0].missing, 2);
+        db.close().await;
+    }
+
     #[tokio::test]
     async fn no_parallel_download_or_stale_cancellation() {
         let jobs = Downloads::default();
-        let (p, rx) = jobs.begin(request()).unwrap();
-        assert!(jobs.begin(request()).is_err());
+        let (p, rx) = jobs.begin(&[request()], false).unwrap();
+        assert!(jobs.begin(&[request()], false).is_err());
         assert!(jobs.cancel(p.id + 1).is_err());
         let _ = jobs.cancel(p.id).unwrap();
         rx.await.unwrap();
-        assert!(jobs.begin(request()).is_err());
+        assert!(jobs.begin(&[request()], false).is_err());
         jobs.update(|p| p.state = "cancelled");
-        let (next, _) = jobs.begin(request()).unwrap();
+        let (next, _) = jobs.begin(&[request()], false).unwrap();
         assert_ne!(next.id, p.id);
         assert!(jobs.cancel(p.id).is_err());
     }
@@ -466,7 +814,11 @@ mod tests {
             Arc::new(Hub::new(database.pool.clone(), rest.clone(), tx, vec![]))
         };
         state.hub = hub();
-        let (progress, _) = state.link.downloads.begin(req.clone()).unwrap();
+        let (progress, _) = state
+            .link
+            .downloads
+            .begin(std::slice::from_ref(&req), false)
+            .unwrap();
         let start = DateTime::from_timestamp(req.start, 0).unwrap();
         let end = DateTime::from_timestamp(req.end, 0).unwrap();
         let run = || fill(&state, &req.inst, start, end, Series::DownloadedTrades);
@@ -490,7 +842,7 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert_eq!((parts[0].start, parts[0].end), (req.start, req.end));
         let original: i64 = sqlx::query_scalar(
-            "SELECT close::bigint FROM market.candle_1m WHERE ts=to_timestamp(1711929660)",
+            "SELECT close::bigint FROM market.saved_candle_1m WHERE ts=to_timestamp(1711929660)",
         )
         .fetch_one(&state.pool)
         .await

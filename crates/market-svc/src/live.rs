@@ -76,7 +76,15 @@ mod tests {
         sqlx::query("INSERT INTO market.instrument(inst_id,inst_type,base_ccy,quote_ccy,lot_sz,min_sz,tick_sz)
             VALUES ('TEST-USDT','SPOT','TEST','USDT',0.00000001,0.00000001,0.00000001)")
             .execute(pool).await.unwrap();
-        let link = Arc::new(LinkStatus::default());
+        let link = Arc::new(LinkStatus {
+            history: crate::startup::History::new(&["TEST-USDT".into(), "UNKNOWN-USDT".into()]),
+            ..Default::default()
+        });
+        let mut temporary = writer(pool.clone(), Arc::default());
+        let mut watch = temporary.live.subscribe();
+        temporary.on_candle(candle("TEST-USDT", 0)).await;
+        assert_eq!(watch.try_recv().unwrap().inst_id, "TEST-USDT");
+        assert!(temporary.pending.is_empty() && temporary.last_closed.is_empty());
         let mut buffered = writer(pool.clone(), link.clone());
         buffered.on_candle(candle("TEST-USDT", 0)).await;
         assert_eq!(link.bars_received.load(Ordering::Relaxed), 1);
@@ -112,7 +120,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 4);
-        let link = Arc::new(LinkStatus::default());
+        let link = Arc::new(LinkStatus {
+            history: crate::startup::History::new(&["TEST-USDT".into(), "UNKNOWN-USDT".into()]),
+            ..Default::default()
+        });
         let (tx, rx) = mpsc::channel(1);
         tx.send(WsEvent::Candle(candle("UNKNOWN-USDT", 0)))
             .await
@@ -196,6 +207,12 @@ impl Writer {
         let now = chrono::Utc::now().timestamp();
         self.link.last_tick_at.store(now, Ordering::Relaxed);
         self.link.bars_received.fetch_add(1, Ordering::Relaxed);
+        // 浏览临时行情只更新图表，不写入历史库或登记缺口。
+        if !self.link.history.contains(&c.inst_id) {
+            self.last_closed.remove(&c.inst_id);
+            let _ = self.live.send(c);
+            return;
+        }
         // 实时缺口检测：只对"已收盘"的 K 线判定，未收盘会反复推送，不能当游标
         if c.is_closed {
             if let Some(prev) = self.last_closed.get(&c.inst_id).copied() {

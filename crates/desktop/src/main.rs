@@ -408,7 +408,7 @@ impl App {
                     self.close_calendar();
                     return Task::none();
                 }
-                Message::Symbol(symbol::Msg::Open)
+                Message::Symbol(symbol::Msg::Open | symbol::Msg::OpenBatch)
                 | Message::ArrowKey(_)
                 | Message::KeyPan(_)
                 | Message::ResetPrice
@@ -438,7 +438,7 @@ impl App {
         if (self.deleting() || self.delete_prompt.is_some() || self.paper.config_open())
             && matches!(
                 &msg,
-                Message::Symbol(symbol::Msg::Open)
+                Message::Symbol(symbol::Msg::Open | symbol::Msg::OpenBatch)
                     | Message::ToggleChartMax
                     | Message::ArrowKey(_)
                     | Message::KeyPan(_)

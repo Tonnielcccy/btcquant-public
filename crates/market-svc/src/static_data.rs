@@ -124,14 +124,13 @@ pub async fn sync_open_interest(rest: &OkxRest, pool: &PgPool, inst_id: &str) ->
 pub async fn poll_open_interest(
     rest: std::sync::Arc<OkxRest>,
     pool: PgPool,
-    instruments: Vec<String>,
     hub: std::sync::Arc<crate::hub::Hub>,
     interval_secs: u64,
 ) {
     let mut tick = tokio::time::interval(Duration::from_secs(interval_secs.max(5)));
     loop {
         tick.tick().await;
-        let mut targets = instruments.clone();
+        let mut targets = hub.collection_ids(false);
         targets.extend(hub.watched_perps().await);
         targets.sort();
         targets.dedup();

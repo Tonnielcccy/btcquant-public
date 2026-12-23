@@ -358,41 +358,42 @@ impl App {
                     self.bars.is_empty() && matches!(self.load, LoadState::Ready),
                     |v| v != "ready",
                 );
-        let completed = s
-            .download
-            .as_ref()
-            .filter(|p| !p.active() && p.written > 0)
-            .filter(|p| {
-                self.status
+        let finished = s.download.as_ref().filter(|p| !p.active()).filter(|p| {
+            self.status
+                .as_ref()
+                .and_then(|old| old.download.as_ref())
+                .map_or(true, |old| old.id != p.id || old.active())
+        });
+        let completed = finished
+            .map(|p| p.changed_instruments())
+            .unwrap_or_default();
+        let changed = |id: &str| {
+            completed.iter().any(|item| item == id)
+                || self
+                    .status
                     .as_ref()
-                    .and_then(|old| old.download.as_ref())
-                    .map_or(true, |old| old.id != p.id || old.active())
-            })
-            .map(|p| p.inst.clone());
-        if let Some(inst) = &completed {
-            self.market
-                .chart_snapshots
-                .retain(|(i, _, _)| i.id() != inst);
-        }
+                    .is_some_and(|old| old.history.contains_key(id) != s.history.contains_key(id))
+        };
+        let reload = changed(self.inst.id());
+        self.market
+            .chart_snapshots
+            .retain(|(inst, _, _)| !changed(inst.id()));
         let refresh_ranges = self.page == Page::Settings
             && self.settings_section == crate::settings::Section::History
             && self.downloads.show_ranges
-            && (self.status.is_none()
-                || completed.is_some()
-                || history_finished
-                || (self
-                    .status
-                    .as_ref()
-                    .and_then(|old| old.download.as_ref())
-                    .is_some_and(|p| p.active())
-                    && s.download.as_ref().is_some_and(|p| !p.active())));
+            && (self.status.is_none() || finished.is_some() || history_finished || reload);
+        let recheck = match finished {
+            Some(job) => self.downloads.after_download(job, self.tz),
+            None => Task::none(),
+        };
         self.status = Some(s);
-        let ranges = if refresh_ranges {
+        let refresh = if refresh_ranges {
             self.downloads.refresh()
         } else {
             Task::none()
         };
-        if history_finished || completed.as_deref() == Some(self.inst.id()) {
+        let ranges = Task::batch([recheck, refresh]);
+        if history_finished || reload {
             // 同步前读到的短历史或空图需要重新拉取，保留用户已经拖到的视口。
             self.can_load_more = true;
             return Task::batch([ranges, self.request_bars()]);

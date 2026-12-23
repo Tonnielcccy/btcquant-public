@@ -77,7 +77,7 @@ pub async fn latest_candle_ts(
     pool: &PgPool,
     inst_id: &str,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-    let row = sqlx::query("SELECT max(ts) AS ts FROM market.candle_1m WHERE inst_id = $1")
+    let row = sqlx::query("SELECT max(ts) AS ts FROM market.saved_candle_1m WHERE inst_id = $1")
         .bind(inst_id)
         .fetch_one(pool)
         .await?;
@@ -92,7 +92,7 @@ pub async fn earliest_candle_ts(
     pool: &PgPool,
     inst_id: &str,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-    let row = sqlx::query("SELECT min(ts) AS ts FROM market.candle_1m WHERE inst_id = $1")
+    let row = sqlx::query("SELECT min(ts) AS ts FROM market.saved_candle_1m WHERE inst_id = $1")
         .bind(inst_id)
         .fetch_one(pool)
         .await?;
@@ -100,9 +100,10 @@ pub async fn earliest_candle_ts(
 }
 
 pub async fn candle_count(pool: &PgPool, inst_id: &str) -> Result<i64> {
-    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM market.candle_1m WHERE inst_id = $1")
-        .bind(inst_id)
-        .fetch_one(pool)
-        .await?;
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM market.saved_candle_1m WHERE inst_id = $1")
+            .bind(inst_id)
+            .fetch_one(pool)
+            .await?;
     Ok(n)
 }

@@ -104,7 +104,7 @@ pub(crate) async fn query_period(
                max(high) AS high, min(low) AS low,
                (array_agg(close ORDER BY ts DESC))[1] AS last_close,
                sum(vol) AS vol, count(*) AS n, bool_and(is_closed) AS closed
-          FROM market.candle_1m
+          FROM market.saved_candle_1m
          WHERE inst_id = $1 AND ts < COALESCE($2::timestamptz, 'infinity'::timestamptz)
            {start_filter} {download_filter}
          GROUP BY bucket ORDER BY bucket DESC LIMIT $3

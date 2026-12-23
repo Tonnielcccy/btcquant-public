@@ -6,15 +6,15 @@ use server_core::{
     db,
     okx::{OkxRest, Sub, SubUpdate},
     store,
-    types::InstType,
 };
 use sqlx::PgPool;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -39,6 +39,12 @@ impl History {
                 .collect(),
         ))
     }
+    pub fn contains(&self, inst: &str) -> bool {
+        self.0.read().unwrap().contains_key(inst)
+    }
+    fn remove(&self, inst: &str) {
+        self.0.write().unwrap().remove(inst);
+    }
     pub fn snapshot(&self) -> Phases {
         self.0.read().unwrap().clone()
     }
@@ -54,25 +60,6 @@ impl History {
             _ => None,
         }
     }
-}
-
-async fn subscribe_known(
-    pool: &PgPool,
-    instruments: &[String],
-    subscribed: &mut HashSet<String>,
-    tx: &mpsc::UnboundedSender<SubUpdate>,
-) -> anyhow::Result<()> {
-    let stored: Vec<String> =
-        sqlx::query_scalar("SELECT inst_id FROM market.instrument WHERE inst_id = ANY($1)")
-            .bind(instruments)
-            .fetch_all(pool)
-            .await?;
-    for inst in stored {
-        if subscribed.insert(inst.clone()) {
-            tx.send(SubUpdate::Add(Sub::candle_1m(inst)))?;
-        }
-    }
-    Ok(())
 }
 
 async fn prepare(rest: &OkxRest, pool: &PgPool, cfg: &Config, inst: &str) -> anyhow::Result<()> {
@@ -101,124 +88,199 @@ async fn prepare(rest: &OkxRest, pool: &PgPool, cfg: &Config, inst: &str) -> any
     Ok(())
 }
 
-pub async fn synchronize(
+// 未在界面中更改过的品种仍按 INSTRUMENTS 配置启动。
+pub async fn restore(pool: &PgPool, instruments: &mut Vec<String>) -> anyhow::Result<Vec<String>> {
+    let preferences: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT inst_id, enabled FROM market.collection_preference ORDER BY inst_id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut stopped = Vec::new();
+    for (inst, enabled) in preferences {
+        instruments.retain(|id| id != &inst);
+        if enabled {
+            instruments.push(inst);
+        } else {
+            stopped.push(inst);
+        }
+    }
+    instruments.sort();
+    instruments.dedup();
+    Ok(stopped)
+}
+
+pub struct Change {
+    pub inst: String,
+    pub enabled: bool,
+    pub reply: oneshot::Sender<Result<Phases, String>>,
+}
+
+struct Collector {
     cfg: Config,
     pool: PgPool,
-    rest: Arc<OkxRest>,
     hub: Arc<Hub>,
     link: Arc<LinkStatus>,
-    tx: mpsc::UnboundedSender<SubUpdate>,
-) {
-    let mut subscribed = HashSet::new();
-    // 已有产品不等交易所目录刷新。新产品必须先建好外键引用。
-    if let Err(error) = subscribe_known(&pool, &cfg.instruments, &mut subscribed, &tx).await {
-        warn!(%error, "读取本地产品失败，将在目录同步后重试");
-    }
-    let mut initialized = HashSet::new();
-    let mut jobs = tokio::task::JoinSet::new();
-    let mut catalog_complete = false;
-    loop {
-        if !catalog_complete {
-            let mut catalog = Vec::new();
-            catalog_complete = true;
-            for kind in [InstType::Spot, InstType::Swap] {
-                match rest.instruments(kind).await {
-                    Ok(list) => {
-                        let wanted: Vec<_> = list
-                            .iter()
-                            .filter(|p| cfg.instruments.contains(&p.inst_id))
-                            .cloned()
-                            .collect();
-                        if let Err(error) = store::upsert_instruments(&pool, &wanted).await {
-                            warn!(%error, ?kind, "产品写入失败");
-                            catalog_complete = false;
-                        }
-                        catalog.extend(list);
-                    }
-                    Err(error) => {
-                        warn!(%error, ?kind, "产品目录同步失败");
-                        catalog_complete = false;
-                    }
-                }
-            }
-            if catalog_complete {
-                hub.seed_catalog(catalog).await;
-            }
-            if let Err(error) = subscribe_known(&pool, &cfg.instruments, &mut subscribed, &tx).await
-            {
-                warn!(%error, "启动订阅失败");
-                catalog_complete = false;
-            }
+    bbo: Option<mpsc::UnboundedSender<SubUpdate>>,
+    workers: BTreeMap<String, JoinSet<()>>,
+    maintenance_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Collector {
+    fn launch(&mut self, inst: String) {
+        let (pool, hub, link, cfg) = (
+            self.pool.clone(),
+            self.hub.clone(),
+            self.link.clone(),
+            self.cfg.clone(),
+        );
+        if let Some(tx) = &self.bbo {
+            let _ = tx.send(SubUpdate::Add(Sub::bbo(inst.clone())));
         }
-        for inst in &cfg.instruments {
-            if initialized.contains(inst) {
-                continue;
-            }
-            if !subscribed.contains(inst) {
-                link.history.set(inst, Phase::Degraded);
-                catalog_complete = false;
-                continue;
-            }
-            let (rest, pool, cfg, hub, link, inst) = (
-                rest.clone(),
-                pool.clone(),
-                cfg.clone(),
-                hub.clone(),
-                link.clone(),
-                inst.clone(),
-            );
-            jobs.spawn(async move {
-                let result = prepare(&rest, &pool, &cfg, &inst).await;
-                hub.invalidate_history(&inst).await;
-                match result {
-                    Ok(()) => {
-                        link.history.set(&inst, Phase::Ready);
-                        if let Err(error) = hub
-                            .long_candles(&inst, market_timeframe::Timeframe::D1, 1, None)
+        let maintenance_slots = self.maintenance_slots.clone();
+        self.workers
+            .entry(inst.clone())
+            .or_default()
+            .spawn(async move {
+                let rest = hub.rest.clone();
+                let mut subscribed = false;
+                loop {
+                    let result = async {
+                        if !subscribed {
+                            // 已有产品不等交易所目录刷新，新产品先写外键引用。
+                            let known: bool = sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM market.instrument WHERE inst_id=$1)",
+                            )
+                            .bind(&inst)
+                            .fetch_one(&pool)
+                            .await?;
+                            if known {
+                                hub.subscribe_collection(&inst)?;
+                                subscribed = true;
+                            }
+                            if hub.ensure_catalog().await {
+                                if let Some(item) = hub.instrument(&inst).await {
+                                    store::upsert_instruments(&pool, &[item]).await?;
+                                    if !subscribed {
+                                        hub.subscribe_collection(&inst)?;
+                                        subscribed = true;
+                                    }
+                                }
+                            }
+                            anyhow::ensure!(subscribed, "尚未获取产品资料");
+                        }
+                        prepare(&rest, &pool, &cfg, &inst).await
+                    }
+                    .await;
+                    hub.invalidate_history(&inst).await;
+                    match result {
+                        Ok(()) => {
+                            link.history.set(&inst, Phase::Ready);
+                            if let Err(error) = crate::backfill::print_gap_summary(
+                                &pool,
+                                std::slice::from_ref(&inst),
+                            )
                             .await
-                        {
-                            warn!(%inst, %error, "预热长周期行情失败");
+                            {
+                                warn!(%inst,%error,"读取缺口统计失败");
+                            }
+                            if let Err(error) = hub
+                                .long_candles(&inst, market_timeframe::Timeframe::D1, 1, None)
+                                .await
+                            {
+                                warn!(%inst,%error,"预热长周期行情失败");
+                            }
+                            break;
                         }
-                        Some(inst)
-                    }
-                    Err(error) => {
-                        warn!(%inst, %error, "启动同步未完成，稍后重试");
-                        link.history.set(&inst, Phase::Degraded);
-                        None
+                        Err(error) => {
+                            link.history.set(&inst, Phase::Degraded);
+                            warn!(%inst,%error,"启动同步未完成，稍后重试");
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                        }
                     }
                 }
+                maintain(inst, rest, pool, hub, maintenance_slots).await;
             });
+    }
+
+    async fn change(&mut self, inst: &str, enabled: bool) -> Result<Phases, String> {
+        if self.hub.is_collected(inst) == enabled {
+            return Ok(self.link.history.snapshot());
         }
-        while let Some(result) = jobs.join_next().await {
-            match result {
-                Ok(Some(inst)) => {
-                    initialized.insert(inst);
-                }
-                Ok(None) => {}
-                Err(error) => warn!(%error, "启动同步任务中断，将重试"),
+        let link = self.link.clone();
+        let _lock = link.data_changes.lock().await;
+        if link.downloads.involves(inst) {
+            return Err("该品种正在下载或补齐，请在任务结束后更改采集".into());
+        }
+        // 首次开启的旧版临时品种只接纳自开启以来的实时数据。停用再开启保留原界线。
+        sqlx::query(
+            "INSERT INTO market.collection_preference(inst_id,enabled,ws_since)
+                     VALUES ($1,$2,CASE WHEN $2 THEN now() END)
+                     ON CONFLICT (inst_id) DO UPDATE SET enabled=excluded.enabled",
+        )
+        .bind(inst)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| {
+            warn!(%error,%inst,"保存采集配置失败");
+            "无法保存采集清单".to_string()
+        })?;
+        if enabled {
+            link.history.set(inst, Phase::Preparing);
+            self.hub.change_collection(inst, true).await;
+            self.launch(inst.to_owned());
+        } else {
+            if let Some(mut worker) = self.workers.remove(inst) {
+                worker.shutdown().await;
+            }
+            link.history.remove(inst);
+            self.hub.change_collection(inst, false).await;
+            if let Some(tx) = &self.bbo {
+                let _ = tx.send(SubUpdate::Remove(Sub::bbo(inst.to_owned())));
             }
         }
-        if catalog_complete && cfg.instruments.iter().all(|i| initialized.contains(i)) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    }
-    if let Err(error) = backfill::print_gap_summary(&pool, &cfg.instruments).await {
-        warn!(%error, "查询历史缺口失败");
+        Ok(link.history.snapshot())
     }
 }
 
-pub async fn maintain(
+pub async fn manage(
+    cfg: Config,
+    pool: PgPool,
+    hub: Arc<Hub>,
+    link: Arc<LinkStatus>,
+    mut commands: mpsc::Receiver<Change>,
+    bbo: Option<mpsc::UnboundedSender<SubUpdate>>,
+) {
+    let mut collector = Collector {
+        cfg,
+        pool,
+        hub,
+        link,
+        bbo,
+        workers: BTreeMap::new(),
+        maintenance_slots: Arc::new(tokio::sync::Semaphore::new(3)),
+    };
+    for inst in collector.hub.collection_ids(false) {
+        collector.launch(inst);
+    }
+    while let Some(change) = commands.recv().await {
+        let result = collector.change(&change.inst, change.enabled).await;
+        let _ = change.reply.send(result);
+    }
+}
+
+async fn maintain(
     inst: String,
     rest: Arc<OkxRest>,
     pool: PgPool,
     hub: Arc<Hub>,
-    link: Arc<LinkStatus>,
+    slots: Arc<tokio::sync::Semaphore>,
 ) {
-    while link.history.unavailable(&inst).is_some() {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
     loop {
+        // 维护事务占用一条连接，写入和校验还需要额外连接，避免多品种同时占满池。
+        let Ok(permit) = slots.acquire().await else {
+            return;
+        };
         if let Err(error) = mark_history::repair(rest.clone(), &pool, &inst, true).await {
             warn!(%inst, %error, "标记价格自动回补失败，下次继续");
         }
@@ -227,6 +289,7 @@ pub async fn maintain(
             Err(error) => warn!(%inst, %error, "历史缺口自动修复失败，下次继续"),
             _ => {}
         }
+        drop(permit);
         tokio::time::sleep(Duration::from_secs(300)).await;
     }
 }

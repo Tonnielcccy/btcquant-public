@@ -20,7 +20,7 @@ pub async fn repair(
         .execute(&mut *lock)
         .await?;
     let bounds: (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT min(ts), LEAST(max(ts), date_trunc('minute',now()) - interval '2 minutes') FROM market.candle_1m WHERE inst_id=$1 AND is_closed AND (NOT $2 OR source <> 'download')")
+        "SELECT min(ts), LEAST(max(ts), date_trunc('minute',now()) - interval '2 minutes') FROM market.saved_candle_1m WHERE inst_id=$1 AND is_closed AND (NOT $2 OR source <> 'download')")
         .bind(inst).bind(automatic).fetch_one(pool).await?;
     let (Some(start), Some(last)) = bounds else {
         return Ok(());

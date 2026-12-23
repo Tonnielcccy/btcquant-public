@@ -370,23 +370,29 @@ GET /api/search?q=XAU&limit=20
 - 排序规则在服务端（`server-core/src/symbols.rs`）：完全匹配 > 币种+计价货币 >
   币种前缀 > 子串；USDT 计价和状态为 live 的略微靠前。
 
-同一品种可以临时查看行情，也可以单独下载历史数据。下载不会改变 `INSTRUMENTS` 的持续采集清单。
+同一品种可以临时查看行情，也可以单独下载历史数据。下载不会改变持续采集清单。
 
 | 数据来源 | 行情和回测 |
 | --- | --- |
-| 持续采集 | 本机数据库保存分钟线，可用于回测。每次最多读取 5,000 根 K 线 |
-| 主动下载 | 在「设置 → 历史数据」选品种和起止日期。未持续采集的品种只用已下载且已收盘的分钟线回测 |
+| 持续采集 | 本机数据库保存分钟线，可用于回测。停止采集会保留历史数据。每次最多读取 5,000 根 K 线 |
+| 主动下载 | 在「设置 → 数据管理」选品种和起止日期。未采集过的品种只用已下载且已收盘的分钟线回测 |
 | 临时浏览 | 按需向交易所获取，每次最多 300 根 K 线。临时报价和零星实时记录不能用于回测 |
 
-`HttpDataClient.bars()` 的分页请求带有 `require_collected=true`。如果品种既未持续采集，也没有下载过历史分钟线，服务返回 HTTP 400。
+`HttpDataClient.bars()` 的分页请求带有 `require_collected=true`。如果品种既未采集过，也没有下载过历史分钟线，服务返回 HTTP 400。
 `ApiClient.candles()` 和 `HttpDataClient.candles()` 仍可用于临时浏览。
 
-**历史下载接口**
+**数据管理接口**
 
-- `POST /api/history/download` 接收 `{"inst":"ETH-USDT","start":1711929600,"end":1712016000}`。起止时间为按分钟对齐的 Unix 秒，包含起点，不包含终点。桌面端按界面时区把首尾日期换算为这一范围，今天只取已收盘的分钟。
-- `GET /api/status` 的 `download` 字段报告最近一次任务。每个服务同时只运行一个下载任务。
-- `POST /api/history/cancel` 接收当前任务的 `{"id":123}`，任务编号为整数。重新提交同一请求可续传，已保存的分钟会保留。
-- `GET /api/history/ranges` 列出本地近期连续区间，按结束时间倒序排列。每项包含 `inst`、`start` 和 `end`。回测前请确认整个目标区间均有数据。
+`POST /api/history/batch` 和 `POST /api/history/gaps` 都接受下列 JSON。时间为 UTC Unix 秒，按完整分钟对齐，起点包含，终点不包含。每批 1 到 50 个品种，重复项按第一次出现的顺序保留。
+
+```json
+{"insts":["BTC-USDT","ETH-USDT-SWAP"],"start":1711929600,"end":1712016000}
+```
+
+- `gaps` 只检查本地已收盘分钟。每个品种返回成交价 `trades`，永续合约另有标记价格 `marks`。`missing` 和 `count` 分别为全部缺失分钟数和缺口段数，`ranges` 列出前 20 段的起止秒数。
+- `batch` 按顺序执行下载。每个服务同时只运行一个任务。传入 `"repair":true` 时重新核对全部缺口并仅补分钟线。单品种下载仍可用 `POST /api/history/download`，请求示例为 `{"inst":"ETH-USDT","start":1711929600,"end":1712016000}`。
+- `GET /api/status` 的 `download.items` 提供各品种状态、写入数和消息。单个品种失败后继续下一项。`POST /api/history/cancel` 接受 `{"id":123}`（将 123 替换为实际任务编号），停止当前项和剩余项，保留已写入的数据。重新提交未完成的品种会跳过已完整的分钟。
+- `GET /api/history/ranges` 按结束时间倒序返回可回测的连续成交分钟区间，每项包含品种代码和起止秒数。`POST /api/collection` 接受 `{"inst":"ETH-USDT","enabled":true}`，传 `false` 停止持续采集并保留历史。返回值与 `GET /api/status` 的 `history` 相同。采集选择按数据库保存，覆盖对应品种的 `INSTRUMENTS` 初始配置。
 
 `GET /api/candles` 在原有 `inst/tf/bars` 外增加来源与显示元数据：
 

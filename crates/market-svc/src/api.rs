@@ -53,6 +53,8 @@ pub struct AppState {
 #[derive(Default)]
 pub struct LinkStatus {
     pub downloads: crate::download::Downloads,
+    pub data_changes: tokio::sync::Mutex<()>,
+    pub collection: Option<tokio::sync::mpsc::Sender<crate::startup::Change>>,
     pub history: crate::startup::History,
     /// OKX 行情 WebSocket 当前是否连着
     pub okx_ws: AtomicBool,
@@ -357,10 +359,12 @@ async fn candles(
     let minutes = period.seconds() / 60;
     let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     let collected = st.hub.is_collected(&q.inst);
+    let archived = q.require_collected && !collected && st.hub.has_collected(&q.inst);
+    let collected = collected || archived;
     let downloaded = q.require_collected && !collected && st.hub.downloaded(&q.inst).await;
     if q.require_collected && !collected && !downloaded {
         return Err(invalid_request(&format!(
-            "{} 当前仅提供临时行情，请先在「设置 → 历史数据」中下载回测区间",
+            "{} 当前仅提供临时行情，请先在「设置 → 数据管理」中下载回测区间",
             q.inst
         )));
     }
@@ -435,7 +439,7 @@ async fn candles(
         }));
     }
     let sql = "SELECT ts, open, high, low, close, vol, is_closed
-                 FROM market.candle_1m
+                 FROM market.saved_candle_1m
                 WHERE inst_id = $1
                   AND ($2::timestamptz IS NULL OR ts < $2)
                   AND (NOT $4 OR (source='download' AND is_closed))
@@ -653,7 +657,7 @@ async fn ticker(State(st): State<AppState>, Query(q): Query<TickerQuery>) -> imp
                 (array_agg(c.close ORDER BY c.ts DESC))[1],
                 (array_agg(c.close ORDER BY c.ts ASC))[1],
                 sum(c.close * c.vol * COALESCE(i.ct_val, 1))
-           FROM market.candle_1m c
+           FROM market.saved_candle_1m c
            LEFT JOIN market.instrument i ON i.inst_id = c.inst_id
           WHERE c.inst_id = $1 AND c.ts >= now() - interval '24 hours'",
     )
@@ -1296,7 +1300,7 @@ async fn coverage_cached(pool: &PgPool, now: i64) -> Vec<InstCoverage> {
                 count(*)::bigint,
                 extract(epoch FROM min(ts))::bigint,
                 extract(epoch FROM max(ts))::bigint
-           FROM market.candle_1m
+           FROM market.saved_candle_1m
           GROUP BY inst_id
           ORDER BY inst_id",
     )
@@ -1376,11 +1380,11 @@ async fn coverage(State(st): State<AppState>, Query(q): Query<CoverageQuery>) ->
         format!(
             "SELECT count(DISTINCT bucket)::bigint, extract(epoch FROM min(bucket))::bigint,
                  extract(epoch FROM max(bucket))::bigint FROM (
-                 SELECT {bucket} AS bucket FROM market.candle_1m WHERE inst_id = $1) source"
+                 SELECT {bucket} AS bucket FROM market.saved_candle_1m WHERE inst_id = $1) source"
         )
     } else {
         "SELECT count(*)::bigint, extract(epoch FROM min(ts))::bigint,
-                extract(epoch FROM max(ts))::bigint FROM market.candle_1m WHERE inst_id = $1"
+                extract(epoch FROM max(ts))::bigint FROM market.saved_candle_1m WHERE inst_id = $1"
             .into()
     };
     let (bars, first_ts, last_ts): (i64, Option<i64>, Option<i64>) = sqlx::query_as(&query)
@@ -1536,7 +1540,7 @@ async fn derivs(State(st): State<AppState>, Query(q): Query<DerivQuery>) -> impl
         (Some((oi, _, _)), Some(cv)) => {
             // 持仓量(张) × 面值(币/张) × 价格 = 名义价值(USDT)
             let price: Option<Decimal> = sqlx::query_scalar(
-                "SELECT close FROM market.candle_1m WHERE inst_id = $1 ORDER BY ts DESC LIMIT 1",
+                "SELECT close FROM market.saved_candle_1m WHERE inst_id = $1 ORDER BY ts DESC LIMIT 1",
             )
             .bind(&q.inst)
             .fetch_optional(&st.pool)

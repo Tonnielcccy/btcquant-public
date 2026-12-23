@@ -24,7 +24,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 use server_core::config::Config;
 use server_core::db;
-use server_core::okx::{OkxRest, Sub};
+use server_core::okx::OkxRest;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -79,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let cfg = Config::from_env()?;
+    let mut cfg = Config::from_env()?;
     let stop_file = lifecycle::stop_file();
     let maintenance =
         std::env::args().any(|arg| matches!(arg.as_str(), "--repair-marks" | "--repair-gaps"));
@@ -96,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
     // 1. 数据库
     let pool = db::connect(&cfg.database_url).await?;
     db::ensure_ready(&pool).await?;
+    let stopped = startup::restore(&pool, &mut cfg.instruments).await?;
     let created = db::ensure_partitions(&pool, 3).await?;
     info!(created, "分区检查完成");
     if std::env::args().any(|arg| arg == "--repair-marks") {
@@ -138,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.instruments.clone(),
     ));
 
+    hub.restore_stopped(stopped);
     hub.restore_downloads().await?;
     let mut background = tokio::task::JoinSet::new();
     let mut producers = tokio::task::JoinSet::new();
@@ -157,10 +159,9 @@ async fn main() -> anyhow::Result<()> {
     {
         let rest_oi = Arc::clone(&rest);
         let pool_oi = pool.clone();
-        let insts = cfg.instruments.clone();
         let hub_oi = Arc::clone(&hub);
         background.spawn(async move {
-            static_data::poll_open_interest(rest_oi, pool_oi, insts, hub_oi, 30).await;
+            static_data::poll_open_interest(rest_oi, pool_oi, hub_oi, 30).await;
         });
     }
 
@@ -172,7 +173,9 @@ async fn main() -> anyhow::Result<()> {
 
     // 链路状态：由写入器更新、由 /api/status 读取。
     // 界面上"OKX 行情"和"本地服务"必须是两个独立状态，否则断哪一段都看不出来。
+    let (collection_tx, collection_rx) = mpsc::channel(32);
     let link = Arc::new(api::LinkStatus {
+        collection: Some(collection_tx),
         history: startup::History::new(&cfg.instruments),
         started_at: chrono::Utc::now().timestamp(),
         ..Default::default()
@@ -200,23 +203,15 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // HTTP 已可读取本地数据。新库先写产品表，避免实时 K 线违反外键约束。
-    background.spawn(startup::synchronize(
+    let (bbo_tx, bbo_rx) = mpsc::unbounded_channel();
+    background.spawn(startup::manage(
         cfg.clone(),
         pool.clone(),
-        rest.clone(),
         hub.clone(),
         link.clone(),
-        sub_tx,
+        collection_rx,
+        cfg.subscribe_bbo.then_some(bbo_tx),
     ));
-    for inst in &cfg.instruments {
-        background.spawn(startup::maintain(
-            inst.clone(),
-            rest.clone(),
-            pool.clone(),
-            hub.clone(),
-            link.clone(),
-        ));
-    }
 
     let business_url = cfg.okx_ws_business.clone();
     let ws_proxy = cfg.ws_proxy.clone();
@@ -236,18 +231,19 @@ async fn main() -> anyhow::Result<()> {
 
     // BBO 属于公共频道，要单独一条连接
     if cfg.subscribe_bbo {
-        let bbo_subs: Vec<Sub> = cfg
-            .instruments
-            .iter()
-            .map(|i| Sub::bbo(i.clone()))
-            .collect();
-        info!(count = bbo_subs.len(), url = %cfg.okx_ws_public, "订阅 BBO");
         let public_url = cfg.okx_ws_public.clone();
         // 公共盘口连接的状态不能覆盖 K 线通道的连接状态。
         let (tx_public, mut rx_public) = mpsc::channel(256);
         producers.spawn(async move { while rx_public.recv().await.is_some() {} });
         producers.spawn(async move {
-            server_core::okx::ws::run(public_url, ws_proxy, bbo_subs, tx_public).await;
+            server_core::okx::ws::run_dynamic(
+                public_url,
+                ws_proxy,
+                Vec::new(),
+                Some(bbo_rx),
+                tx_public,
+            )
+            .await;
         });
     }
 

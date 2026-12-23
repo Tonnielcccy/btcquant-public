@@ -1,5 +1,6 @@
 //! Download closed minutes using the same local service as the chart and backtests.
 mod calendar;
+mod management;
 use crate::{
     client, fmt,
     icon::Glyph,
@@ -14,6 +15,8 @@ use iced::{
     widget::{column, container, horizontal_space, progress_bar, row, text, text_input, tooltip},
     Alignment, Border, Element, Fill, Task,
 };
+use management::Scan;
+pub(crate) use management::Tab;
 use serde::Deserialize;
 const HISTORY_START: i64 = 1_483_228_800;
 
@@ -29,9 +32,36 @@ pub(crate) struct Progress {
     total: i64,
     pub written: i64,
     message: String,
+    #[serde(default)]
+    items: Vec<Item>,
+    #[serde(default)]
+    repair: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Item {
+    inst: String,
+    state: String,
+    written: i64,
+    message: String,
 }
 
 impl Progress {
+    pub(super) fn changed_instruments(&self) -> Vec<String> {
+        if self.items.is_empty() {
+            return if self.written > 0 {
+                vec![self.inst.clone()]
+            } else {
+                vec![]
+            };
+        }
+        self.items
+            .iter()
+            .filter(|i| i.written > 0)
+            .map(|i| i.inst.clone())
+            .collect()
+    }
+
     fn snippet(&self) -> String {
         format!("from datetime import datetime, timezone\nfrom btcquant import HttpDataClient\n\nstart = datetime.fromtimestamp({}, timezone.utc)\nend = datetime.fromtimestamp({}, timezone.utc)\nbars = HttpDataClient().bars({}, start, end, timeframe=\"1m\")\nprint(len(bars))\n",
             self.start, self.end, serde_json::to_string(&self.inst).unwrap())
@@ -51,6 +81,15 @@ pub(crate) struct Interval {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) tab: Tab,
+    others: Vec<String>,
+    scan: Option<Scan>,
+    recheck: Option<(i64, i64, i32)>,
+    scanning: bool,
+    scan_id: u64,
+    expanded_gap: Option<usize>,
+    changing: Option<String>,
+    confirm_stop: Option<String>,
     calendar: Option<Picker>,
     pub(super) show_ranges: bool,
     details_for: Option<i64>,
@@ -68,6 +107,15 @@ pub(crate) struct State {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Msg {
+    Tab(Tab),
+    SelectMany(Vec<String>),
+    Scan,
+    Scanned(u64, Result<Scan, String>),
+    GapDetails(usize),
+    Repair,
+    ConfirmStop(Option<String>),
+    Collection(String, bool),
+    CollectionUpdated(Result<std::collections::BTreeMap<String, String>, String>),
     Calendar(calendar::Event),
     Refresh,
     Intervals(u64, Result<Vec<Interval>, String>),
@@ -181,24 +229,7 @@ impl State {
 
 fn submit(path: &'static str, body: serde_json::Value) -> Task<Message> {
     Task::perform(
-        async move {
-            let reply = client::client()
-                .post(format!("{}/api/history/{path}", crate::base()))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|_| "无法连接本地行情服务".to_string())?;
-            if reply.status() == reqwest::StatusCode::NOT_FOUND {
-                return Err("请启动支持历史下载的开发版行情服务".into());
-            }
-            if !reply.status().is_success() {
-                return Err(client::api_error(reply).await);
-            }
-            reply
-                .json()
-                .await
-                .map_err(|_| "下载状态解析失败".to_string())
-        },
+        management::post(format!("history/{path}"), body),
         |result| Message::Download(Msg::Submitted(result)),
     )
 }
@@ -305,10 +336,82 @@ impl App {
 
     pub(super) fn update_download(&mut self, msg: Msg) -> Task<Message> {
         let form = &mut self.downloads;
-        if !matches!(&msg, Msg::Intervals(..) | Msg::Refresh) {
+        if matches!(&msg, Msg::Scanned(id,_) if *id!=form.scan_id) {
+            return Task::none();
+        }
+        if !matches!(
+            &msg,
+            Msg::Intervals(..) | Msg::Refresh | Msg::ToggleDetails(_) | Msg::GapDetails(_)
+        ) {
             form.error = None;
         }
+        if matches!(
+            &msg,
+            Msg::Instrument(_)
+                | Msg::From(_)
+                | Msg::To(_)
+                | Msg::SelectMany(_)
+                | Msg::Calendar(calendar::Event::Select(_))
+                | Msg::UseInterval(_)
+        ) {
+            form.clear_scan();
+        }
         match msg {
+            Msg::Tab(tab) => {
+                form.tab = tab;
+                form.confirm_stop = None;
+                form.calendar = None;
+                return iced::widget::scrollable::snap_to(
+                    iced::widget::scrollable::Id::new("settings-content"),
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
+            Msg::SelectMany(ids) if !ids.is_empty() => {
+                let mut ids = ids.into_iter();
+                form.inst = ids.next().unwrap();
+                form.others = ids.collect();
+            }
+            Msg::Scan if !form.scanning => return form.check_gaps(self.tz),
+            Msg::Scanned(_, result) => {
+                form.scanning = false;
+                match result {
+                    Ok(scan) => form.scan = Some(scan),
+                    Err(error) => form.error = Some(error),
+                }
+            }
+            Msg::GapDetails(idx) => {
+                form.expanded_gap = (form.expanded_gap != Some(idx)).then_some(idx)
+            }
+            Msg::Repair if !form.sending => {
+                if let Some(scan) = form.scan.as_ref().filter(|s| s.tz == self.tz) {
+                    let ids = scan.incomplete();
+                    if !ids.is_empty() {
+                        let (start, end) = (scan.start, scan.end);
+                        form.clear_scan();
+                        form.recheck = Some((start, end, self.tz));
+                        return form.launch(ids, start, end, true);
+                    }
+                }
+            }
+            Msg::ConfirmStop(id) => form.confirm_stop = id,
+            Msg::Collection(inst, enabled) if form.changing.is_none() => {
+                form.confirm_stop = None;
+                form.changing = Some(inst.clone());
+                return management::change(inst, enabled);
+            }
+            Msg::CollectionUpdated(result) => {
+                form.changing = None;
+                match result {
+                    Ok(history) => {
+                        form.clear_scan();
+                        if let Some(mut status) = self.status.clone() {
+                            status.history = history;
+                            return self.status_updated(status);
+                        }
+                    }
+                    Err(e) => form.error = Some(e),
+                }
+            }
             Msg::Calendar(event) => {
                 if self.page == crate::model::Page::Settings
                     && self.settings_section == crate::settings::Section::History
@@ -338,20 +441,21 @@ impl App {
                 form.calendar = None;
                 form.show_ranges = false;
                 form.inst = v.inst;
+                form.others.clear();
                 form.from = local_date(v.start, self.tz).to_string();
                 form.to = local_date(v.end - 60, self.tz).to_string();
             }
-            Msg::Instrument(v) => form.inst = v,
+            Msg::Instrument(v) => {
+                form.inst = v;
+                form.others.clear();
+            }
             Msg::From(v) => form.from = v,
             Msg::To(v) => form.to = v,
             Msg::Start if !form.sending => match form.request(self.tz, Utc::now().timestamp()) {
                 Ok((inst, start, end)) => {
-                    form.sending = true;
-                    form.inst = inst.clone();
-                    return submit(
-                        "download",
-                        serde_json::json!({"inst":inst,"start":start,"end":end}),
-                    );
+                    form.inst = inst;
+                    form.clear_scan();
+                    return form.launch(form.selection(), start, end, false);
                 }
                 Err(e) => form.error = Some(e.into()),
             },
@@ -373,14 +477,28 @@ impl App {
                     .and_then(|s| s.download.as_ref())
                     .filter(|p| p.id == id && !p.active())
                 {
-                    form.inst = job.inst.clone();
+                    let ids = if job.items.is_empty() {
+                        vec![job.inst.clone()]
+                    } else {
+                        job.items
+                            .iter()
+                            .filter(|i| i.state != "done")
+                            .map(|i| i.inst.clone())
+                            .collect()
+                    };
+                    if ids.is_empty() {
+                        return Task::none();
+                    }
+                    form.inst = ids[0].clone();
+                    form.others = ids[1..].to_vec();
+                    form.clear_scan();
                     form.from = local_date(job.start, self.tz).to_string();
                     form.to = local_date(job.end - 60, self.tz).to_string();
-                    form.sending = true;
-                    return submit(
-                        "download",
-                        serde_json::json!({"inst":job.inst,"start":job.start,"end":job.end}),
-                    );
+                    if job.repair {
+                        form.tab = Tab::Gaps;
+                        form.recheck = Some((job.start, job.end, self.tz));
+                    }
+                    return form.launch(ids, job.start, job.end, job.repair);
                 }
             }
             Msg::Cancel(id) if !form.sending => {
@@ -395,7 +513,10 @@ impl App {
                             status.download = Some(p);
                         }
                     }
-                    Err(e) => form.error = Some(e),
+                    Err(e) => {
+                        form.recheck = None;
+                        form.error = Some(e)
+                    }
                 }
             }
             _ => {}
@@ -407,6 +528,17 @@ impl App {
         let form = &self.downloads;
         let status = self.status.as_ref();
         let online = status.is_some_and(|s| s.server.ok && s.db.ok);
+        if form.tab == Tab::Collection {
+            return motion::button(text("添加品种").size(12), Tone::Secondary)
+                .padding([7, 11])
+                .height(32)
+                .radius(5.0)
+                .on_press_maybe(
+                    (online && form.changing.is_none())
+                        .then_some(Message::Symbol(crate::symbol::Msg::Open)),
+                )
+                .into();
+        }
         if let Some(job) = status
             .and_then(|s| s.download.as_ref())
             .filter(|j| j.active())
@@ -415,6 +547,8 @@ impl App {
             return action(
                 if cancelling {
                     "正在取消"
+                } else if job.repair {
+                    "取消补齐"
                 } else {
                     "取消下载"
                 },
@@ -424,6 +558,17 @@ impl App {
         }
         let ready =
             online && !form.sending && form.request(self.tz, Utc::now().timestamp()).is_ok();
+        if form.tab == Tab::Gaps {
+            return action(
+                if form.scanning {
+                    "检查中"
+                } else {
+                    "检查缺口"
+                },
+                (ready && !form.scanning).then_some(Msg::Scan),
+                Tone::Secondary,
+            );
+        }
         action(
             if form.sending {
                 "提交中"
@@ -439,9 +584,19 @@ impl App {
         let form = &self.downloads;
         let now = Utc::now().timestamp();
         let online = self.status.as_ref().is_some_and(|s| s.server.ok && s.db.ok);
-        let selected = Inst::parse(&form.inst)
-            .map(|inst| inst.display())
-            .unwrap_or_else(|| "选择品种".to_owned());
+        let tabs = form.tabs();
+        if form.tab == Tab::Collection {
+            return column![tabs, self.collection_view(online, compact)]
+                .spacing(16)
+                .into();
+        }
+        let selected = if form.others.is_empty() {
+            Inst::parse(&form.inst)
+                .map(|inst| inst.display())
+                .unwrap_or_else(|| "选择品种".to_owned())
+        } else {
+            format!("已选 {} 个品种", form.others.len() + 1)
+        };
         let picker = iced::widget::button(
             row![
                 text(selected).size(13).width(Fill),
@@ -469,12 +624,21 @@ impl App {
             },
             ..Default::default()
         })
-        .on_press(Message::Symbol(crate::symbol::Msg::Open));
-        let mut instrument = row![picker]
-            .align_y(Alignment::Center)
-            .spacing(6)
-            .width(220);
-        if form.inst != self.inst.id() {
+        .on_press(Message::Symbol(if form.others.is_empty() {
+            crate::symbol::Msg::Open
+        } else {
+            crate::symbol::Msg::OpenBatch
+        }));
+        let mut instrument = row![
+            picker,
+            motion::button(text("多选").size(12), Tone::Ghost)
+                .padding([7, 5])
+                .on_press(Message::Symbol(crate::symbol::Msg::OpenBatch))
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6)
+        .width(220);
+        if form.inst != self.inst.id() || !form.others.is_empty() {
             instrument = instrument.push(tooltip(
                 motion::button(ui::glyph(Glyph::Undo, 15., th::dim()), Tone::Ghost)
                     .padding(7)
@@ -506,31 +670,78 @@ impl App {
             fields.push(notice(error));
         }
 
+        let mut content = column![
+            tabs,
+            group(
+                if form.tab == Tab::Gaps {
+                    "检查范围"
+                } else {
+                    "行情下载"
+                },
+                fields
+            )
+        ]
+        .spacing(16);
+        if form.tab == Tab::Gaps {
+            if let Some(scan) = form.scan.as_ref().filter(|s| s.tz == self.tz) {
+                let can_repair = online
+                    && !form.sending
+                    && !self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.download.as_ref())
+                        .is_some_and(Progress::active);
+                content = content.push(form.gaps_view(scan, self.tz, can_repair, compact));
+            }
+        }
         let mut local = vec![];
         if let Some(job) = self.status.as_ref().and_then(|s| s.download.as_ref()) {
             let expanded = form.details_for == Some(job.id);
             let state = match job.state.as_str() {
                 "done" => "已完成",
+                "running" if job.repair => "补齐中",
                 "running" => "下载中",
                 "cancelling" => "取消中",
                 "cancelled" => "已取消",
                 _ => "未完成",
             };
             local.push(setting(
-                "最近下载",
+                if job.repair {
+                    "最近补齐"
+                } else {
+                    "最近下载"
+                },
                 disclosure(
-                    format!("{} · {state}", job.inst),
+                    if job.items.len() > 1 {
+                        let completed = job.items.iter().filter(|i| i.state == "done").count();
+                        format!("{completed} / {} · {state}", job.items.len())
+                    } else {
+                        format!("{} · {state}", job.inst)
+                    },
                     expanded,
                     Msg::ToggleDetails(job.id),
                 ),
                 compact,
             ));
             if job.active() {
-                let progress = job.covered as f32 / job.total.max(1) as f32;
+                let mut progress = job.covered as f32 / job.total.max(1) as f32;
+                if job.items.len() > 1 {
+                    let finished = job
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item.state.as_str(), "done" | "failed"))
+                        .count();
+                    progress = (finished as f32 + progress) / job.items.len() as f32;
+                }
                 local.push(
                     container(
                         row![
-                            text(job.stage.clone()).size(13),
+                            text(if job.items.len() > 1 {
+                                format!("{} · {}", job.inst, job.stage)
+                            } else {
+                                job.stage.clone()
+                            })
+                            .size(13),
                             progress_bar(0.0..=1.0, progress.clamp(0., 1.)).height(5),
                             text(format!("{:.0}%", progress * 100.)).size(13)
                         ]
@@ -543,7 +754,7 @@ impl App {
                 );
             }
             let failed = job.state == "failed";
-            if failed && !job.message.is_empty() {
+            if failed && !job.message.is_empty() && job.items.len() <= 1 {
                 local.push(notice(&job.message));
             }
             if expanded {
@@ -554,10 +765,18 @@ impl App {
                         stamp(job.end - 60, self.tz)
                     ))
                     .size(13),
-                    text(format!(
-                        "已覆盖 {} / {} 分钟，本次写入 {} 根",
-                        job.covered, job.total, job.written
-                    ))
+                    text(if job.items.len() > 1 {
+                        let written: i64 = job.items.iter().map(|item| item.written).sum();
+                        format!(
+                            "共写入 {} 根",
+                            written + if job.active() { job.written } else { 0 }
+                        )
+                    } else {
+                        format!(
+                            "已覆盖 {} / {} 分钟，本次写入 {} 根",
+                            job.covered, job.total, job.written
+                        )
+                    })
                     .color(th::dim())
                     .size(13)
                 ]
@@ -565,7 +784,30 @@ impl App {
                 if !failed && !job.message.is_empty() {
                     info = info.push(text(job.message.clone()).size(13).color(th::dim()));
                 }
-                if job.state == "done" {
+                if job.items.len() > 1 {
+                    for item in &job.items {
+                        let state = match item.state.as_str() {
+                            "done" => format!("已写入 {} 根", item.written),
+                            "queued" => "等待中".into(),
+                            "running" => "处理中".into(),
+                            "cancelled" => "已取消".into(),
+                            _ => item.message.clone(),
+                        };
+                        info = info.push(
+                            row![
+                                text(item.inst.clone()).size(13),
+                                horizontal_space(),
+                                text(state).size(13).color(if item.state == "failed" {
+                                    th::warn()
+                                } else {
+                                    th::dim()
+                                })
+                            ]
+                            .spacing(10),
+                        );
+                    }
+                }
+                if job.state == "done" && job.items.len() <= 1 {
                     info = info.push(action(
                         if form.copied == Some(job.id) {
                             "已复制"
@@ -582,7 +824,11 @@ impl App {
                 local.push(setting(
                     "未完成的任务",
                     action(
-                        "继续下载",
+                        if job.repair {
+                            "继续补齐"
+                        } else {
+                            "继续下载"
+                        },
                         (online && !form.sending).then_some(Msg::Resume(job.id)),
                         Tone::Secondary,
                     ),
@@ -661,9 +907,7 @@ impl App {
                     .into(),
             );
         }
-        column![group("行情下载", fields), group("本地数据", local)]
-            .spacing(20)
-            .into()
+        content.push(group("本地数据", local)).into()
     }
 }
 
@@ -725,6 +969,51 @@ mod tests {
             "eth".into(),
             Ok(hits),
         )));
+    }
+
+    #[test]
+    fn batch_picks_are_applied_together_and_collection_does_not_change_chart() {
+        use crate::symbol::Msg as Search;
+        let (mut app, _) = App::new();
+        app.inst = Inst::new("BTC-USDT");
+        let _ = app.update_inner(Message::Page(Page::Settings));
+        let _ = app.update_inner(Message::Settings(SettingsMsg::Section(Section::History)));
+        let _ = app.update_download(Msg::Instrument("BTC-USDT".into()));
+        let _ = app.update_inner(Message::Symbol(Search::OpenBatch));
+        search_for_eth(&mut app);
+        let _ = app.update_inner(Message::Symbol(Search::Submit));
+        let _ = app.update_inner(Message::Symbol(Search::Submit));
+        let _ = app.update_inner(Message::Symbol(Search::Pick(1)));
+        assert!(app.symbol.open);
+        assert_eq!(app.downloads.selection(), ["BTC-USDT"]);
+        let _ = app.update_inner(Message::Symbol(Search::RemoveBatch("BTC-USDT".into())));
+        let _ = app.update_inner(Message::Symbol(Search::ApplyBatch));
+        assert!(!app.symbol.open);
+        assert_eq!(app.downloads.selection(), ["ETH-USDT", "ETH-USDT-SWAP"]);
+        let _ = app.update_download(Msg::Tab(Tab::Gaps));
+        let _ = app.update_inner(Message::Symbol(Search::OpenBatch));
+        let _ = app.update_inner(Message::Symbol(Search::ClearBatch));
+        let _ = app.update_inner(Message::Escape);
+        assert_eq!(app.downloads.selection(), ["ETH-USDT", "ETH-USDT-SWAP"]);
+        let _ = app.update_download(Msg::Tab(Tab::Collection));
+        search_for_eth(&mut app);
+        let _ = app.update_inner(Message::Symbol(Search::Pick(1)));
+        assert_eq!(app.downloads.changing.as_deref(), Some("ETH-USDT-SWAP"));
+        assert_eq!(app.inst.id(), "BTC-USDT");
+        assert!(!app.downloads.sending);
+    }
+
+    #[test]
+    fn changing_the_range_discards_a_late_scan() {
+        let (mut app, _) = App::new();
+        app.downloads = form("2024-04-01");
+        let _ = app.update_download(Msg::Scan);
+        let id = app.downloads.scan_id;
+        assert!(app.downloads.scanning);
+        let _ = app.update_download(Msg::To("2024-04-02".into()));
+        let _ = app.update_download(Msg::Scanned(id, Err("stale".into())));
+        assert!(app.downloads.error.is_none());
+        assert!(!app.downloads.scanning);
     }
 
     #[test]

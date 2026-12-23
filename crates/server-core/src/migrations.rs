@@ -26,6 +26,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "mark_candles",
         sql: include_str!("../../../infra/postgres/mark_candles.sql"),
     },
+    Migration {
+        version: 4,
+        name: "collection_preference",
+        sql: include_str!("../../../infra/postgres/migrations/02_collection.sql"),
+    },
 ];
 
 fn checksum(sql: &str) -> String {
@@ -123,7 +128,7 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap();
-        assert_eq!(count, 3);
+        assert_eq!(count, latest_version());
         // 真实事务失败必须回滚 DDL 和版本记录。
         let mut broken = Vec::from_iter(MIGRATIONS.iter().map(|m| Migration {
             version: m.version,
@@ -131,7 +136,7 @@ mod tests {
             sql: m.sql,
         }));
         broken.push(Migration {
-            version: 4,
+            version: latest_version() + 1,
             name: "broken",
             sql: "CREATE TABLE public.must_rollback(id int); SELECT 1/0;",
         });

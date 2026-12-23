@@ -268,7 +268,7 @@ impl Section {
         match self {
             Self::General => "通用",
             Self::Chart => "行情图表",
-            Self::History => "历史数据",
+            Self::History => "数据管理",
             Self::Accounts => "账户管理",
             Self::Workspace => "研究与运行",
             Self::Storage => "存储与备份",

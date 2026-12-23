@@ -27,12 +27,14 @@ enum Target {
     #[default]
     Market,
     History,
+    Collection,
 }
 
 #[derive(Debug, Default)]
 pub struct State {
     pub open: bool,
     target: Target,
+    batch: Option<Vec<String>>,
     pub query: String,
     pub hits: Vec<SymbolDto>,
     pub load: LoadState,
@@ -44,6 +46,10 @@ pub struct State {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Open,
+    OpenBatch,
+    ApplyBatch,
+    ClearBatch,
+    RemoveBatch(String),
     Close,
     Query(String),
     Search(u64, String),
@@ -61,7 +67,11 @@ pub enum Msg {
 impl App {
     fn symbol_target(&self) -> Target {
         if self.page == Page::Settings && self.settings_section == Section::History {
-            Target::History
+            if self.downloads.tab == crate::download::Tab::Collection {
+                Target::Collection
+            } else {
+                Target::History
+            }
         } else {
             Target::Market
         }
@@ -69,13 +79,37 @@ impl App {
 
     pub(crate) fn update_symbol(&mut self, msg: Msg) -> Task<Message> {
         match msg {
-            Msg::Open => {
+            Msg::ApplyBatch | Msg::ClearBatch | Msg::RemoveBatch(_) => {
+                if !self.symbol.open
+                    || self.symbol.target != Target::History
+                    || self.symbol_target() != Target::History
+                {
+                    return Task::none();
+                }
+                if let Some(batch) = &mut self.symbol.batch {
+                    match msg {
+                        Msg::ApplyBatch if !batch.is_empty() => {
+                            self.symbol.open = false;
+                            let ids = std::mem::take(batch);
+                            return self.update_download(crate::download::Msg::SelectMany(ids));
+                        }
+                        Msg::ClearBatch => batch.clear(),
+                        Msg::RemoveBatch(id) => batch.retain(|item| item != &id),
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            Msg::Open | Msg::OpenBatch => {
                 self.timeframe_open = false;
                 self.indicators_open = false;
                 if self.symbol.open {
                     return Task::none();
                 }
                 self.symbol.target = self.symbol_target();
+                self.symbol.batch = (self.symbol.target == Target::History
+                    && matches!(msg, Msg::OpenBatch))
+                .then(|| self.downloads.selection());
                 self.symbol.open = true;
                 self.symbol.cursor = 0;
                 self.symbol.query.clear();
@@ -177,6 +211,15 @@ impl App {
                     return Task::none();
                 }
                 let cursor = self.symbol.cursor;
+                // 输入框和全局快捷键都可能提交回车。多选时只添加一次。
+                if self.symbol.batch.as_ref().is_some_and(|ids| {
+                    self.symbol
+                        .hits
+                        .get(cursor)
+                        .is_some_and(|hit| ids.contains(&hit.inst_id))
+                }) {
+                    return Task::none();
+                }
                 self.update_symbol(Msg::Pick(cursor))
             }
             Msg::Pick(index) => {
@@ -186,10 +229,27 @@ impl App {
                 let Some(hit) = self.symbol.hits.get(index).cloned() else {
                     return Task::none();
                 };
-                self.symbol.open = false;
                 if self.symbol.target != self.symbol_target() {
+                    self.symbol.open = false;
                     return Task::none();
                 }
+                if let Some(ids) = &mut self.symbol.batch {
+                    if ids.contains(&hit.inst_id) {
+                        ids.retain(|inst| inst != &hit.inst_id);
+                    } else if ids.len() < 50 {
+                        ids.push(hit.inst_id);
+                    }
+                    return Task::none();
+                }
+                if self.symbol.target == Target::Collection {
+                    if !hit.is_live() || hit.collected == Some(true) {
+                        return Task::none();
+                    }
+                    self.symbol.open = false;
+                    return self
+                        .update_download(crate::download::Msg::Collection(hit.inst_id, true));
+                }
+                self.symbol.open = false;
                 if self.symbol.target == Target::History {
                     // 指定下载品种时不变更图表、订阅或采集状态。
                     return self.update_download(crate::download::Msg::Instrument(hit.inst_id));
@@ -256,7 +316,7 @@ impl App {
 
     /// 搜索面板本身（含压暗背景）。
     pub(crate) fn symbol_view(&self) -> Element<'_, Message> {
-        let history = self.symbol.target == Target::History;
+        let history = self.symbol.target != Target::Market;
         let input = text_input(
             if history {
                 "搜索品种，如 ETH、BTC、XAU"
@@ -308,7 +368,11 @@ impl App {
 
         let mut body = iced::widget::column![
             row![
-                text(if history {
+                text(if self.symbol.target == Target::Collection {
+                    "添加采集品种"
+                } else if self.symbol.batch.is_some() {
+                    "批量选择品种"
+                } else if history {
                     "选择交易品种"
                 } else {
                     "切换标的"
@@ -326,11 +390,60 @@ impl App {
                 ui::vertical_scroll(list)
                     .id(scrollable::Id::new(LIST_ID))
                     .height(Length::Fixed(
-                        (self.window_size.height - 212.0).clamp(96.0, 320.0)
+                        (self.window_size.height
+                            - if self.symbol.batch.is_some() {
+                                344.0
+                            } else {
+                                212.0
+                            })
+                        .clamp(96.0, 320.0)
                     ))
             )
             .width(Fill),
         ];
+        if let Some(ids) = &self.symbol.batch {
+            {
+                let mut picked = iced::widget::column![].spacing(2);
+                for id in ids {
+                    picked = picked.push(
+                        motion::button(
+                            row![
+                                text(id.clone()).size(12),
+                                horizontal_space(),
+                                text("移除").color(th::dim()).size(12)
+                            ],
+                            motion::Tone::Ghost,
+                        )
+                        .width(Fill)
+                        .padding([4, 10])
+                        .on_press(Message::Symbol(Msg::RemoveBatch(id.clone()))),
+                    );
+                }
+                body = body.push(ui::vertical_scroll(picked).height(Length::Fixed(78.0)));
+            }
+            body = body.push(
+                row![
+                    text(format!("已选 {} / 50", ids.len()))
+                        .size(13)
+                        .color(if ids.len() == 50 {
+                            th::warn()
+                        } else {
+                            th::text()
+                        }),
+                    horizontal_space(),
+                    motion::button(text("清空").size(13), motion::Tone::Ghost)
+                        .padding([7, 12])
+                        .on_press(Message::Symbol(Msg::ClearBatch)),
+                    motion::button(text("确定").size(13), motion::Tone::Secondary)
+                        .padding([7, 16])
+                        .on_press_maybe(
+                            (!ids.is_empty()).then_some(Message::Symbol(Msg::ApplyBatch))
+                        )
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+            );
+        }
         if !history {
             body = body.push(
                 row![text("↑↓ 选择 · Enter 切换 · Esc 关闭")
@@ -396,7 +509,26 @@ impl App {
             text("停牌").size(10).color(th::down()).into()
         };
 
-        let content = if self.symbol.target == Target::History {
+        let content = if self.symbol.target != Target::Market {
+            let label = if self.symbol.target == Target::Collection {
+                if hit.collected == Some(true) {
+                    "已添加"
+                } else if hit.is_live() {
+                    "添加"
+                } else {
+                    ""
+                }
+            } else if let Some(ids) = &self.symbol.batch {
+                if ids.contains(&hit.inst_id) {
+                    "已选"
+                } else if ids.len() == 50 {
+                    "已达上限"
+                } else {
+                    "选择"
+                }
+            } else {
+                ""
+            };
             row![
                 text(hit.pair()).size(13).width(Fill).color(if selected {
                     th::accent()
@@ -405,6 +537,11 @@ impl App {
                 }),
                 badge,
                 text(hit.kind_label()).size(13).color(th::dim()),
+                text(label).size(13).color(if label == "已选" {
+                    th::accent()
+                } else {
+                    th::dim()
+                }),
             ]
         } else {
             row![

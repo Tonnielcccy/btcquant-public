@@ -1,9 +1,7 @@
 //! 临时标的（按需行情）。
 //!
-//! `INSTRUMENTS` 里配置的标的是"采集"标的：它们的 1m K 线在数据库里，
-//! 桌面端和 Python 看到的是同一份。但界面上可以切到**任意**一个交易所产品，
-//! 那些标的没有采集、数据库里一行都没有。
-//!
+//! INSTRUMENTS 与本地采集偏好共同决定持续订阅的品种。
+//! 其它品种按需展示临时行情，主动下载和停用前保存的分钟仍可单独用于回测。
 //! 这一层负责把它们变成"能看"的：
 //!   * 目录：缓存交易所全量产品列表，供搜索用（10 分钟过期）
 //!   * 懒加载：第一次被点开时，按用户要的周期向交易所取现成 K 线
@@ -78,8 +76,8 @@ pub struct Hub {
     downloaded: RwLock<std::collections::HashSet<String>>,
     /// 往 WS 连接里增删订阅
     subs: mpsc::UnboundedSender<SubUpdate>,
-    /// 启动配置里采集的标的：这些走数据库，不进这里
-    collected: Vec<String>,
+    /// 用户停采后仍保留历史读取资格。临时订阅永远不加入这张表。
+    collected: std::sync::RwLock<std::collections::BTreeMap<String, bool>>,
     catalog: RwLock<Catalog>,
     catalog_refresh: Mutex<()>,
     /// 临时标的 → 最后一次被请求的时间
@@ -101,7 +99,7 @@ impl Hub {
             pool,
             rest,
             subs,
-            collected,
+            collected: std::sync::RwLock::new(collected.into_iter().map(|id| (id, true)).collect()),
             catalog: RwLock::new(Catalog::default()),
             catalog_refresh: Mutex::new(()),
             watching: Mutex::new(HashMap::new()),
@@ -112,7 +110,51 @@ impl Hub {
 
     /// 这个标的的行情是不是由本服务持续采集（数据库里有完整历史）。
     pub fn is_collected(&self, inst_id: &str) -> bool {
-        self.collected.iter().any(|i| i == inst_id)
+        self.collected.read().unwrap().get(inst_id) == Some(&true)
+    }
+
+    pub fn has_collected(&self, inst: &str) -> bool {
+        self.collected.read().unwrap().contains_key(inst)
+    }
+
+    pub fn collection_ids(&self, include_stopped: bool) -> Vec<String> {
+        self.collected
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, enabled)| include_stopped || **enabled)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn restore_stopped(&self, ids: Vec<String>) {
+        self.collected
+            .write()
+            .unwrap()
+            .extend(ids.into_iter().map(|i| (i, false)));
+    }
+
+    pub async fn change_collection(&self, inst: &str, enabled: bool) {
+        let mut watching = self.watching.lock().await;
+        self.collected
+            .write()
+            .unwrap()
+            .insert(inst.to_owned(), enabled);
+        // 临时和持续订阅共用同一频道。提升时移交所有权，避免过期清理误退订。
+        watching.remove(inst);
+        if !enabled {
+            let _ = self.subs.send(SubUpdate::Remove(Sub::candle_1m(inst)));
+        }
+        self.source_cache
+            .lock()
+            .await
+            .retain(|(id, _), _| id != inst);
+        self.invalidate_history(inst).await;
+    }
+
+    pub fn subscribe_collection(&self, inst: &str) -> anyhow::Result<()> {
+        self.subs.send(SubUpdate::Add(Sub::candle_1m(inst)))?;
+        Ok(())
     }
 
     // 历史下载只对用户主动请求的分钟开放回测，不把临时 WS 缓存当作历史。
@@ -122,7 +164,7 @@ impl Hub {
              AND EXISTS (SELECT 1 FROM market.candle_1m c WHERE c.inst_id=i.inst_id
                          AND source='download' AND is_closed)",
         )
-        .bind(&self.collected)
+        .bind(self.collection_ids(true))
         .fetch_all(&self.pool)
         .await?;
         self.downloaded.write().await.extend(rows);
@@ -344,6 +386,9 @@ impl Hub {
 
         let first = {
             let mut watching = self.watching.lock().await;
+            if self.is_collected(inst_id) {
+                return Ok(());
+            }
             let now = Instant::now();
             let first = !watching.contains_key(inst_id);
             watching.insert(inst_id.to_string(), now);
@@ -600,6 +645,32 @@ mod tests {
             Hub::new(pool, Arc::new(OkxRest::new(base).unwrap()), tx, vec![]),
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn promoting_a_quote_transfers_its_subscription_until_stopped() {
+        let (hub, mut updates) = test_hub("http://127.0.0.1:1");
+        let id = "ETH-USDT";
+        hub.watching
+            .lock()
+            .await
+            .insert(id.into(), Instant::now() - WATCH_TTL);
+        hub.change_collection(id, true).await;
+        hub.subscribe_collection(id).unwrap();
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SubUpdate::Add(Sub::candle_1m(id))
+        );
+        hub.prune_watches().await;
+        assert!(hub.is_collected(id));
+        assert!(updates.try_recv().is_err());
+        hub.change_collection(id, false).await;
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SubUpdate::Remove(Sub::candle_1m(id))
+        );
+        assert!(!hub.is_collected(id));
+        assert!(hub.has_collected(id));
     }
 
     #[tokio::test]

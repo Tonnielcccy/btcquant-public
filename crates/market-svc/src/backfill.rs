@@ -53,7 +53,7 @@ pub(crate) async fn missing_ranges(
     series: Series,
 ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
     let source = match series {
-        Series::Trades | Series::DownloadedTrades => "market.candle_1m",
+        Series::Trades | Series::DownloadedTrades => "market.saved_candle_1m",
         Series::Marks => "market.mark_candle_1m",
     };
     let filter = if series == Series::DownloadedTrades {
@@ -126,7 +126,7 @@ pub async fn repair_gaps(
         - ChronoDuration::minutes(1);
     let (start, aligned): (Option<DateTime<Utc>>, bool) = sqlx::query_as(
         "SELECT min(ts), coalesce(bool_and(extract(epoch FROM ts)::bigint % 60 = 0), true)
-         FROM market.candle_1m WHERE inst_id=$1 AND ts < $2 AND (NOT $3 OR source <> 'download')",
+         FROM market.saved_candle_1m WHERE inst_id=$1 AND ts < $2 AND (NOT $3 OR source <> 'download')",
     )
     .bind(inst)
     .bind(end)
@@ -193,21 +193,7 @@ pub async fn repair_gaps(
         .iter()
         .map(|(a, b)| (*b - *a).num_minutes())
         .sum();
-    // 逐条验证原登记区间已被真实闭合分钟完全覆盖，再关闭登记。
-    stats.repaired_records = sqlx::query(
-        "UPDATE market.data_gap g SET repaired_at=now(), repaired_by='okx_history_repair'
-         WHERE g.inst_id=$1 AND g.timeframe='1m' AND g.kind IN ('missing','unclosed')
-           AND g.repaired_at IS NULL AND g.gap_start >= $2 AND g.gap_end <= $3
-           AND (SELECT count(*) FROM market.candle_1m c
-                WHERE c.inst_id=g.inst_id AND c.ts >= g.gap_start AND c.ts < g.gap_end
-                  AND c.is_closed) = extract(epoch FROM (g.gap_end-g.gap_start))/60",
-    )
-    .bind(inst)
-    .bind(start)
-    .bind(end)
-    .execute(pool)
-    .await?
-    .rows_affected();
+    stats.repaired_records = close_repaired(pool, inst, start, end, Series::Trades).await?;
     info!(?stats, "历史缺口复核完成");
     if stats.remaining != 0 {
         return Err(AppError::Config(format!(
@@ -217,6 +203,32 @@ pub async fn repair_gaps(
     }
     maintenance.commit().await?;
     Ok(stats)
+}
+
+pub(crate) async fn close_repaired(
+    pool: &PgPool,
+    inst: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    series: Series,
+) -> Result<u64> {
+    // 逐条验证原登记区间已被真实闭合分钟完全覆盖，再关闭登记。
+    let count = sqlx::query(
+        "UPDATE market.data_gap g SET repaired_at=now(), repaired_by='okx_history_repair'
+         WHERE g.inst_id=$1 AND g.timeframe='1m' AND g.kind IN ('missing','unclosed')
+           AND g.repaired_at IS NULL AND g.gap_end > $2 AND g.gap_start < $3
+           AND (SELECT count(*) FROM market.saved_candle_1m c
+                WHERE c.inst_id=g.inst_id AND c.ts >= g.gap_start AND c.ts < g.gap_end
+                  AND c.is_closed AND (NOT $4 OR c.source = 'download')) = extract(epoch FROM (g.gap_end-g.gap_start))/60",
+    )
+    .bind(inst)
+    .bind(start)
+    .bind(end)
+    .bind(series == Series::DownloadedTrades)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(count)
 }
 
 #[derive(Debug, Default)]
@@ -386,7 +398,7 @@ pub async fn repair_recent(
 
 async fn stale_unclosed(pool: &PgPool, inst_id: &str) -> Result<i64> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM market.candle_1m \
+        "SELECT count(*) FROM market.saved_candle_1m \
          WHERE inst_id = $1 AND NOT is_closed \
            AND ts < date_trunc('minute', now()) - interval '1 minute'",
     )
