@@ -191,7 +191,7 @@ USDT 金额模式采用 IOC，未完成余单撤销；容量用实际成交价�
 
 ### 5.8 分钟回放与历史标记价格（SDK 0.5.2）
 
-`execution_mode="auto"` 优先使用基础 1m；`minute` 要求 `[start,end)` 完整无缺口；`bar` 保留旧周期快照语义。`mark_price_mode` 为 `auto/required/trade`：`required` 要求逐分钟独立标记 OHLC；`auto` 在完全无标记数据时明示成交代理，标记部分缺失直接失败；`trade` 为显式代理。严格标记回放拒绝非分钟边界的资金费时点。
+`execution_mode="auto"` 优先使用基础 1m；`minute` 要求 `[start,end)` 完整无缺口；`bar` 保留旧周期快照语义。`mark_price_mode` 为 `auto/required/trade`：`required` 要求逐分钟独立标记 OHLC；`auto` 对于本地历史客户端和由其加载的快照要求独立标记数据，旧归档和自定义数据源完全无标记时保留成交代理，标记部分缺失直接失败；`trade` 为显式代理。严格标记回放拒绝非分钟边界的资金费时点。
 
 每个执行分钟的顺序：
 

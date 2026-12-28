@@ -119,7 +119,7 @@ def http_source():
             query = parse_qs(parsed.query)
             requests.append((parsed.path, query))
             status = 200
-            if parsed.path == "/api/candles":
+            if parsed.path in ("/api/candles", "/api/mark-candles"):
                 cursor = int(query.get("end", [2**62])[0])
                 limit = int(query["limit"][0])
                 payload = {"bars": [r for r in rows if r["ts"] < cursor][-limit:]}
@@ -128,6 +128,10 @@ def http_source():
                     "inst_id": i.inst_id, "inst_type": i.inst_type, "ct_val": i.ct_val,
                     "lot_sz": i.lot_sz, "min_sz": i.min_sz, "tick_sz": i.tick_sz, "max_lever": i.max_lever,
                 }.items()} for i in (inst, spot)]
+            elif parsed.path == "/api/funding/coverage":
+                boundary = rows[150]["ts"] * 1000
+                payload = [[(rows[0]["ts"] - 60) * 1000, boundary, True],
+                           [boundary, (rows[-1]["ts"] + 60) * 1000, True]]
             elif parsed.path == "/api/funding":
                 payload = [{"ts": rows[150]["ts"], "rate": "0.000012345678901234"}]
             elif parsed.path == "/api/position-tiers":

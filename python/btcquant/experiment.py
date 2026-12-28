@@ -17,7 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 METHODS = ("bars", "execution_bars", "mark_bars", "instrument", "funding",
-           "position_tiers", "funding_price")
+           "position_tiers", "funding_price", "funding_windows")
 
 
 def _encode(value):
@@ -113,12 +113,14 @@ class RecordingData:
 
     def snapshot(self, config):
         return {"schema_version": 1, "config": _encode(config), "decimal": self.decimal,
-                "available": self.available, "records": self.records}
+                "available": self.available, "records": self.records,
+                "requires_preflight": getattr(self.source, "requires_preflight", False)}
 
 
 class FrozenData:
     def __init__(self, payload):
         self.payload = payload
+        self.requires_preflight = payload.get("requires_preflight", False)
 
     def __getattr__(self, name):
         if name not in self.payload["available"]:

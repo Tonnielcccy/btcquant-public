@@ -27,49 +27,72 @@ pub async fn sync_funding(
     inst_id: &str,
     days: i64,
 ) -> Result<usize> {
-    let cutoff = Utc::now() - ChronoDuration::days(days);
-    let mut after: Option<i64> = None;
-    let mut total = 0usize;
-    let mut prev_oldest: Option<i64> = None;
+    let end = Utc::now();
+    let start = end - ChronoDuration::days(days.max(0));
+    sync_funding_range(rest, pool, inst_id, start, end).await
+}
 
-    for page in 0..200 {
-        let batch = rest.funding_rate_history(inst_id, after, 100).await?;
-        if batch.is_empty() {
-            break;
+pub async fn sync_funding_range(
+    rest: &OkxRest,
+    pool: &PgPool,
+    inst: &str,
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+) -> Result<usize> {
+    let mut cursor = end.timestamp_millis().min(Utc::now().timestamp_millis());
+    let mut total = 0;
+    while cursor > start.timestamp_millis() {
+        let batch = rest.funding_rate_history(inst, Some(cursor), 100).await?;
+        let Some(first) = batch.first() else { break };
+        // 保留起点前最近一次真实结算。它也能证明短区间确实没有跨结算点。
+        let offset = batch
+            .partition_point(|r| r.funding_ts <= start)
+            .saturating_sub(1);
+        let until = chrono::DateTime::<Utc>::from_timestamp_millis(cursor).unwrap();
+        total += store::upsert_funding_page(pool, &batch[offset..], until).await? as usize;
+        cursor = first.funding_ts.timestamp_millis();
+        if cursor > start.timestamp_millis() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
-
-        let oldest = batch.first().map(|f| f.funding_ts).unwrap();
-        total += store::upsert_funding(pool, &batch).await? as usize;
-
-        if oldest <= cutoff {
-            break;
-        }
-        // 翻页没有前进 = 接口忽略了 after，继续循环就是死循环
-        let oldest_ms = oldest.timestamp_millis();
-        if prev_oldest == Some(oldest_ms) {
-            warn!(%inst_id, page, "资金费率翻页无进展，停止");
-            break;
-        }
-        prev_oldest = Some(oldest_ms);
-        after = Some(oldest_ms);
-
-        tokio::time::sleep(Duration::from_millis(120)).await;
     }
-
-    let span = sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
-        "SELECT min(funding_ts) FROM market.funding_rate WHERE inst_id = $1",
-    )
-    .bind(inst_id)
-    .fetch_one(pool)
-    .await?;
-
-    info!(
-        %inst_id,
-        upserted = total,
-        earliest = ?span.map(|t| t.to_rfc3339()),
-        "资金费率已同步"
-    );
+    info!(%inst,total,"资金费率已同步");
     Ok(total)
+}
+
+/// 查询窗口使用毫秒和左闭右开边界。覆盖证据与实际费率分开，便于识别删除和未核验区间。
+pub type FundingWindow = (i64, i64, bool);
+
+pub async fn funding_windows(
+    pool: &PgPool,
+    inst: &str,
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+) -> std::result::Result<Vec<FundingWindow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (extract(epoch FROM w.funding_ts)*1000)::bigint,
+        (extract(epoch FROM w.checked_until)*1000)::bigint, f.funding_ts IS NOT NULL
+        FROM market.funding_window w LEFT JOIN market.funding_rate f USING(inst_id,funding_ts)
+        WHERE w.inst_id=$1 AND w.checked_until>$2 AND w.funding_ts<$3 ORDER BY w.funding_ts",
+    )
+    .bind(inst)
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await
+}
+
+pub fn funding_coverage(windows: &[FundingWindow], start: i64, end: i64) -> (bool, Vec<i64>) {
+    let mut through = start;
+    let mut missing = Vec::new();
+    for &(ts, until, present) in windows {
+        if ts <= through {
+            through = through.max(until);
+        }
+        if ts >= start && ts < end && !present {
+            missing.push(ts);
+        }
+    }
+    (through >= end, missing)
 }
 
 /// 同步保证金阶梯。`BTC-USDT-SWAP` → 按 `instFamily = BTC-USDT` 查。

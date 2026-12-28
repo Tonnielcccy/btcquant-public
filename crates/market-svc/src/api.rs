@@ -86,6 +86,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/coverage", get(coverage))
         .route("/api/derivs", get(derivs))
         .route("/api/funding", get(funding_history))
+        .route("/api/funding/coverage", get(funding_coverage))
         .route("/api/position-tiers", get(position_tiers))
         .route("/ws", get(ws_handler))
         .with_state(state)
@@ -187,6 +188,7 @@ struct InstDto {
     min_sz: Option<String>,
     tick_sz: Option<String>,
     max_lever: Option<String>,
+    listed_at: Option<i64>,
 }
 
 type ApiFailure = (StatusCode, Json<serde_json::Value>);
@@ -215,8 +217,9 @@ async fn instruments(State(st): State<AppState>) -> Result<Json<Vec<InstDto>>, A
         Option<Decimal>,
         Option<Decimal>,
         Option<Decimal>,
+        Option<i64>,
     )> = sqlx::query_as(
-        "SELECT inst_id, inst_type, ct_val, lot_sz, min_sz, tick_sz, max_lever
+        "SELECT inst_id, inst_type, ct_val, lot_sz, min_sz, tick_sz, max_lever, floor(extract(epoch FROM listed_at))::bigint
                FROM market.instrument ORDER BY inst_type, inst_id",
     )
     .fetch_all(&st.pool)
@@ -225,7 +228,8 @@ async fn instruments(State(st): State<AppState>) -> Result<Json<Vec<InstDto>>, A
 
     Ok(Json(
         rows.into_iter()
-            .map(|(id, ty, ct, lot, min, tick, lev)| InstDto {
+            .map(|(id, ty, ct, lot, min, tick, lev, listed_at)| InstDto {
+                listed_at,
                 inst_id: id,
                 inst_type: ty,
                 ct_val: ct.map(|d| d.to_string()),
@@ -412,7 +416,7 @@ async fn candles(
     }
 
     if minutes > 1440 {
-        let bars = if downloaded {
+        let bars = if q.require_collected {
             crate::candle_cache::query_period(&st.pool, &q.inst, period, limit, end, None, true)
                 .await
         } else {
@@ -438,12 +442,18 @@ async fn candles(
             bars: bars.iter().map(bar_dto).collect(),
         }));
     }
-    let sql = "SELECT ts, open, high, low, close, vol, is_closed
-                 FROM market.saved_candle_1m
+    let source = if q.require_collected {
+        "market.backtest_candle_1m"
+    } else {
+        "market.saved_candle_1m"
+    };
+    let sql = format!(
+        "SELECT ts, open, high, low, close, vol, is_closed
+                 FROM {source}
                 WHERE inst_id = $1
                   AND ($2::timestamptz IS NULL OR ts < $2)
-                  AND (NOT $4 OR (source='download' AND is_closed))
-                ORDER BY ts DESC LIMIT $3";
+                ORDER BY ts DESC LIMIT $3"
+    );
 
     let rows: Vec<(
         DateTime<Utc>,
@@ -453,11 +463,10 @@ async fn candles(
         Decimal,
         Decimal,
         bool,
-    )> = match sqlx::query_as(sql)
+    )> = match sqlx::query_as(&sql)
         .bind(&q.inst)
         .bind(end)
         .bind(need_1m)
-        .bind(downloaded)
         .fetch_all(&st.pool)
         .await
     {
@@ -519,10 +528,7 @@ struct FundingQuery {
     end: i64,
 }
 
-async fn funding_history(
-    State(st): State<AppState>,
-    Query(q): Query<FundingQuery>,
-) -> Result<Json<Vec<FundingDto>>, ApiFailure> {
+fn funding_range(q: &FundingQuery) -> Result<(DateTime<Utc>, DateTime<Utc>), ApiFailure> {
     let start = Utc
         .timestamp_opt(q.start, 0)
         .single()
@@ -534,6 +540,25 @@ async fn funding_history(
     if start >= end {
         return Err(invalid_request("需要 start < end，区间为 [start, end)"));
     }
+    Ok((start, end))
+}
+
+async fn funding_coverage(
+    State(st): State<AppState>,
+    Query(q): Query<FundingQuery>,
+) -> Result<Json<Vec<crate::static_data::FundingWindow>>, ApiFailure> {
+    let (start, end) = funding_range(&q)?;
+    crate::static_data::funding_windows(&st.pool, &q.inst, start, end)
+        .await
+        .map(Json)
+        .map_err(query_failed)
+}
+
+async fn funding_history(
+    State(st): State<AppState>,
+    Query(q): Query<FundingQuery>,
+) -> Result<Json<Vec<FundingDto>>, ApiFailure> {
+    let (start, end) = funding_range(&q)?;
     let rows: Vec<(DateTime<Utc>, Decimal)> = sqlx::query_as(
         "SELECT funding_ts, funding_rate FROM market.funding_rate
          WHERE inst_id = $1 AND funding_ts >= $2 AND funding_ts < $3 ORDER BY funding_ts",
@@ -863,6 +888,9 @@ pub(crate) mod history_tests {
             subs,
             vec!["BTC-USDT".into()],
         ));
+        crate::startup::save_config(pool, &["BTC-USDT".into()])
+            .await
+            .unwrap();
         let query = || {
             Query(CandleQuery {
                 inst: "BTC-USDT".into(),
@@ -1300,7 +1328,7 @@ async fn coverage_cached(pool: &PgPool, now: i64) -> Vec<InstCoverage> {
                 count(*)::bigint,
                 extract(epoch FROM min(ts))::bigint,
                 extract(epoch FROM max(ts))::bigint
-           FROM market.saved_candle_1m
+           FROM market.backtest_candle_1m
           GROUP BY inst_id
           ORDER BY inst_id",
     )
@@ -1380,11 +1408,11 @@ async fn coverage(State(st): State<AppState>, Query(q): Query<CoverageQuery>) ->
         format!(
             "SELECT count(DISTINCT bucket)::bigint, extract(epoch FROM min(bucket))::bigint,
                  extract(epoch FROM max(bucket))::bigint FROM (
-                 SELECT {bucket} AS bucket FROM market.saved_candle_1m WHERE inst_id = $1) source"
+                 SELECT {bucket} AS bucket FROM market.backtest_candle_1m WHERE inst_id = $1) source"
         )
     } else {
         "SELECT count(*)::bigint, extract(epoch FROM min(ts))::bigint,
-                extract(epoch FROM max(ts))::bigint FROM market.saved_candle_1m WHERE inst_id = $1"
+                extract(epoch FROM max(ts))::bigint FROM market.backtest_candle_1m WHERE inst_id = $1"
             .into()
     };
     let (bars, first_ts, last_ts): (i64, Option<i64>, Option<i64>) = sqlx::query_as(&query)

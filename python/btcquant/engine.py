@@ -12,6 +12,7 @@ from . import metrics
 from .broker import BacktestBroker, Fees, Fill, Liquidation, Order
 from .data import BarSeries, DataClient, normalize_funding, timeframe_minutes
 from .strategy import Context, Strategy, validate_strategy_source
+from .preflight import check_funding, check_listing, check_prices
 from .timeframes import calendar_kind, shift_open
 
 ZERO = Decimal(0)
@@ -164,6 +165,9 @@ class BacktestEngine:
             self.data = recorder
             try:
                 result = self._run()
+                if (getattr(original_data, "requires_preflight", False)
+                        and self.config.include_funding and self.config.inst.endswith("-SWAP")):
+                    result.data_summary["funding_verified"] = True
                 result.input_snapshot = recorder.snapshot(self.config)
             finally:
                 self.data = original_data
@@ -183,6 +187,10 @@ class BacktestEngine:
             strategy_source = None
 
         # 2. 数据
+        preflight = getattr(self.data, "requires_preflight", False)
+        instrument = self.data.instrument(cfg.inst) if preflight else None
+        if instrument is not None:
+            check_listing(instrument, cfg.start)
         fetch = getattr(self.data, "execution_bars", None)
         execution = (
             fetch(cfg.inst, cfg.start, cfg.end) if fetch and cfg.execution_mode != "bar" else None
@@ -190,7 +198,7 @@ class BacktestEngine:
         if execution is not None:
             from .replay import run_minute
 
-            result = run_minute(self, execution, started, strategy_source)
+            result = run_minute(self, execution, started, strategy_source, instrument)
             result.strategy_path = _strategy_path(self.strategy)
             return result
         if cfg.execution_mode == "minute" or cfg.mark_price_mode == "required":
@@ -212,9 +220,11 @@ class BacktestEngine:
                 if b.is_closed and cfg.start <= b.ts and shift_open(b.ts, cfg.timeframe) <= cfg.end
             ),
         )
+        if preflight:
+            check_prices(cfg, bars, cfg.timeframe)
         if len(bars) == 0:
             raise ValueError(f"{cfg.inst} 在 {cfg.start}~{cfg.end} 没有完整收盘的 K 线")
-        inst = self.data.instrument(cfg.inst)
+        inst = instrument or self.data.instrument(cfg.inst)
 
         gaps = bars.gaps()
         gap_at = {idx: (s, e, n) for s, e, n, idx in gaps}
@@ -253,6 +263,8 @@ class BacktestEngine:
                 for f in self.data.funding(cfg.inst, cfg.start, cfg.end)
                 if cfg.start <= f.ts < cfg.end
             )
+        if preflight:
+            check_funding(self.data, cfg, fundings)
         fidx = 0
 
         self.strategy.on_start(ctx)

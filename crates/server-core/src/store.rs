@@ -9,7 +9,7 @@ use sqlx::{PgPool, QueryBuilder};
 use tracing::debug;
 
 use crate::error::Result;
-use crate::types::{OpenInterestRow, Candle, FundingRecord, Instrument, PositionTierRow};
+use crate::types::{Candle, FundingRecord, Instrument, OpenInterestRow, PositionTierRow};
 
 /// 产品属性 upsert。属性变更时保留旧版本到 `instrument_history`。
 pub async fn upsert_instruments(pool: &PgPool, insts: &[Instrument]) -> Result<u64> {
@@ -65,7 +65,8 @@ pub async fn upsert_instruments(pool: &PgPool, insts: &[Instrument]) -> Result<u
         " ON CONFLICT (inst_id) DO UPDATE SET \
             inst_type = EXCLUDED.inst_type, ct_val = EXCLUDED.ct_val, lot_sz = EXCLUDED.lot_sz, \
             min_sz = EXCLUDED.min_sz, tick_sz = EXCLUDED.tick_sz, max_lever = EXCLUDED.max_lever, \
-            trade_status = EXCLUDED.trade_status, raw = EXCLUDED.raw, synced_at = now()",
+            trade_status = EXCLUDED.trade_status, listed_at = COALESCE(EXCLUDED.listed_at, instrument.listed_at), \
+            raw = EXCLUDED.raw, synced_at = now()",
     );
 
     let res = qb.build().execute(pool).await?;
@@ -116,6 +117,32 @@ pub async fn upsert_candles(pool: &PgPool, candles: &[Candle]) -> Result<u64> {
 
 /// 资金费率：按 (inst_id, funding_ts) 幂等写入。
 pub async fn upsert_funding(pool: &PgPool, records: &[FundingRecord]) -> Result<u64> {
+    store_funding(pool, records, None).await
+}
+
+/// 只有按实际结算时间排序且游标严格前进的完整分页才可以生成覆盖凭据。
+pub async fn upsert_funding_page(
+    pool: &PgPool,
+    records: &[FundingRecord],
+    end: DateTime<Utc>,
+) -> Result<u64> {
+    if records.last().is_some_and(|r| r.funding_ts >= end)
+        || records.windows(2).any(|pair| {
+            pair[0].inst_id != pair[1].inst_id || pair[0].funding_ts >= pair[1].funding_ts
+        })
+    {
+        return Err(crate::error::AppError::Config(
+            "资金费率分页重复或超出查询边界，未核验覆盖".into(),
+        ));
+    }
+    store_funding(pool, records, Some(end)).await
+}
+
+async fn store_funding(
+    pool: &PgPool,
+    records: &[FundingRecord],
+    end: Option<DateTime<Utc>>,
+) -> Result<u64> {
     if records.is_empty() {
         return Ok(0);
     }
@@ -123,6 +150,7 @@ pub async fn upsert_funding(pool: &PgPool, records: &[FundingRecord]) -> Result<
     let ts: Vec<DateTime<Utc>> = records.iter().map(|r| r.funding_ts).collect();
     let rate: Vec<Decimal> = records.iter().map(|r| r.funding_rate).collect();
     let realized: Vec<Option<Decimal>> = records.iter().map(|r| r.realized_rate).collect();
+    let mut tx = pool.begin().await?;
 
     let res = sqlx::query(
         r#"
@@ -137,9 +165,23 @@ pub async fn upsert_funding(pool: &PgPool, records: &[FundingRecord]) -> Result<
     .bind(&ts)
     .bind(&rate)
     .bind(&realized)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-
+    if let Some(end) = end {
+        sqlx::query(
+            "INSERT INTO market.funding_window(inst_id,funding_ts,checked_until)
+            SELECT $1,t,lead(t,1,$3::timestamptz) OVER (ORDER BY t)
+            FROM unnest($2::timestamptz[]) AS events(t)
+            ON CONFLICT(inst_id,funding_ts) DO UPDATE SET checked_until=
+            greatest(funding_window.checked_until,excluded.checked_until)",
+        )
+        .bind(&records[0].inst_id)
+        .bind(&ts)
+        .bind(end)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(res.rows_affected())
 }
 
@@ -183,19 +225,25 @@ pub async fn sync_position_tiers(
         return Ok(false);
     }
 
-    let latest: Vec<(i32, Decimal, Option<Decimal>, Decimal, Decimal, Option<Decimal>)> =
-        sqlx::query_as(
-            r#"
+    let latest: Vec<(
+        i32,
+        Decimal,
+        Option<Decimal>,
+        Decimal,
+        Decimal,
+        Option<Decimal>,
+    )> = sqlx::query_as(
+        r#"
             SELECT tier, min_sz, max_sz, mmr, imr, max_lever
               FROM market.position_tier
              WHERE inst_id = $1
                AND synced_at = (SELECT max(synced_at) FROM market.position_tier WHERE inst_id = $1)
              ORDER BY tier
             "#,
-        )
-        .bind(inst_id)
-        .fetch_all(pool)
-        .await?;
+    )
+    .bind(inst_id)
+    .fetch_all(pool)
+    .await?;
 
     let same = latest.len() == tiers.len()
         && latest.iter().zip(tiers).all(|(a, b)| {

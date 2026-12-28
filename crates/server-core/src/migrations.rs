@@ -31,6 +31,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "collection_preference",
         sql: include_str!("../../../infra/postgres/migrations/02_collection.sql"),
     },
+    Migration {
+        version: 5,
+        name: "backtest_coverage",
+        sql: include_str!("../../../infra/postgres/migrations/03_backtest_coverage.sql"),
+    },
 ];
 
 fn checksum(sql: &str) -> String {

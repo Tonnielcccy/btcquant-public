@@ -12,7 +12,7 @@ import tarfile
 SDK = """
 __init__ __main__ api broker data desktop_backtest desktop_runner engine events
 experiment http_data indicators inspect_script market_snapshot metrics paper
-paper_events paper_runner paper_script paths replay report result_analysis review
+paper_events paper_runner paper_script paths preflight replay report result_analysis review
 rules run_logging simple simulation strategy strategy_archive sweep timeframes usdt
 """.split()
 APP = {"python/btcquant/" + name + ".py" for name in SDK} | {

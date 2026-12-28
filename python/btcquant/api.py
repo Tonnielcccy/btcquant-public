@@ -263,6 +263,10 @@ class ApiClient:
         rows = self._get("/api/funding", inst=inst, start=start, end=end)
         return list(rows)
 
+    def funding_windows(self, inst: str, start: int, end: int):
+        """返回已核验资金费率窗口，起止为毫秒，第三项表示本地结算记录是否存在。"""
+        return self._get("/api/funding/coverage", inst=inst, start=start, end=end)
+
     def position_tiers(self, inst: str) -> list[dict]:
         """保证金阶梯（`min_sz` / `max_sz` / `mmr`），按档位升序。"""
         rows = self._get("/api/position-tiers", inst=inst)

@@ -109,6 +109,19 @@ pub async fn restore(pool: &PgPool, instruments: &mut Vec<String>) -> anyhow::Re
     Ok(stopped)
 }
 
+/// 保留实例配置快照，供只读的 Python 直连客户端判断数据来源。
+pub async fn save_config(pool: &PgPool, active: &[String]) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM market.configured_instrument")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO market.configured_instrument SELECT DISTINCT unnest($1::text[])")
+        .bind(active)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 pub struct Change {
     pub inst: String,
     pub enabled: bool,
@@ -198,7 +211,15 @@ impl Collector {
                         }
                     }
                 }
-                maintain(inst, rest, pool, hub, maintenance_slots).await;
+                maintain(
+                    inst,
+                    rest,
+                    pool,
+                    hub,
+                    maintenance_slots,
+                    cfg.funding_days > 0,
+                )
+                .await;
             });
     }
 
@@ -275,12 +296,20 @@ async fn maintain(
     pool: PgPool,
     hub: Arc<Hub>,
     slots: Arc<tokio::sync::Semaphore>,
+    funding_enabled: bool,
 ) {
+    let mut refresh_funding = false;
     loop {
         // 维护事务占用一条连接，写入和校验还需要额外连接，避免多品种同时占满池。
         let Ok(permit) = slots.acquire().await else {
             return;
         };
+        if refresh_funding && inst.ends_with("-SWAP") {
+            if let Err(error) = static_data::sync_funding(&rest, &pool, &inst, 1).await {
+                warn!(%inst,%error,"增量核验资金费率失败，下次继续");
+            }
+        }
+        refresh_funding = funding_enabled;
         if let Err(error) = mark_history::repair(rest.clone(), &pool, &inst, true).await {
             warn!(%inst, %error, "标记价格自动回补失败，下次继续");
         }

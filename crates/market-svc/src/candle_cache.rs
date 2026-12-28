@@ -89,12 +89,12 @@ pub(crate) async fn query_period(
     limit: i64,
     end: Option<DateTime<Utc>>,
     start: Option<DateTime<Utc>>,
-    downloaded_only: bool,
+    backtest: bool,
 ) -> Result<Vec<Candle>, sqlx::Error> {
-    let download_filter = if downloaded_only {
-        "AND source='download' AND is_closed"
+    let source = if backtest {
+        "market.backtest_candle_1m"
     } else {
-        ""
+        "market.saved_candle_1m"
     };
     let (bucket, interval) = bucket_sql(period);
     let start_filter = if start.is_some() { "AND ts >= $4" } else { "" };
@@ -104,9 +104,9 @@ pub(crate) async fn query_period(
                max(high) AS high, min(low) AS low,
                (array_agg(close ORDER BY ts DESC))[1] AS last_close,
                sum(vol) AS vol, count(*) AS n, bool_and(is_closed) AS closed
-          FROM market.saved_candle_1m
+          FROM {source}
          WHERE inst_id = $1 AND ts < COALESCE($2::timestamptz, 'infinity'::timestamptz)
-           {start_filter} {download_filter}
+           {start_filter}
          GROUP BY bucket ORDER BY bucket DESC LIMIT $3
     )
     SELECT g.bucket, g.first_open, g.high, g.low, g.last_close, g.vol,

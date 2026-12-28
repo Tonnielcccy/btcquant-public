@@ -46,6 +46,7 @@ class Instrument:
     min_sz: Decimal
     tick_sz: Decimal
     max_lever: Decimal | None
+    listed_at: int | None = None  # 上市时间，UTC 秒
 
     def __post_init__(self) -> None:
         if not isinstance(self.inst_id, str) or not self.inst_id:
@@ -278,6 +279,8 @@ class DataClient:
     连接串默认取 `DATABASE_URL`。只读，不写库。
     """
 
+    requires_preflight = True
+
     def __init__(self, dsn: str | None = None):
         import os
 
@@ -314,7 +317,8 @@ class DataClient:
 
     def instruments(self, inst_ids: Sequence[str] | None = None) -> dict[str, Instrument]:
         sql = (
-            "SELECT inst_id, inst_type, ct_val, lot_sz, min_sz, tick_sz, max_lever "
+            "SELECT inst_id, inst_type, ct_val, lot_sz, min_sz, tick_sz, max_lever, "
+            "floor(extract(epoch FROM listed_at))::bigint "
             "FROM market.instrument"
         )
         params: tuple = ()
@@ -352,7 +356,7 @@ class DataClient:
             raise ValueError("数据库基础表为 1m，不能将分钟行情标记为其他基础周期")
         timeframe_minutes(timeframe)
         sql = (
-            "SELECT ts, open, high, low, close, vol, is_closed FROM market.candle_1m "
+            "SELECT ts, open, high, low, close, vol, is_closed FROM market.backtest_candle_1m "
             "WHERE inst_id = %s"
         )
         params: list = [inst_id]
@@ -386,10 +390,22 @@ class DataClient:
 
     def funding_price(self, inst_id: str, ts: datetime) -> Decimal | None:
         with self.conn.cursor() as cur:
-            cur.execute("SELECT open FROM market.candle_1m WHERE inst_id=%s AND ts=%s AND is_closed",
+            cur.execute("SELECT open FROM market.backtest_candle_1m WHERE inst_id=%s AND ts=%s",
                         (inst_id, ts))
             row = cur.fetchone()
             return Decimal(row[0]) if row else None
+
+    def funding_windows(self, inst_id: str, start: datetime, end: datetime):
+        validate_time_range(start, end)
+        with self.conn.cursor() as cur:
+            cur.execute(
+                "SELECT (extract(epoch FROM w.funding_ts)*1000)::bigint, "
+                "(extract(epoch FROM w.checked_until)*1000)::bigint, f.funding_ts IS NOT NULL "
+                "FROM market.funding_window w LEFT JOIN market.funding_rate f USING(inst_id,funding_ts) "
+                "WHERE w.inst_id=%s AND w.checked_until>%s AND w.funding_ts<%s ORDER BY w.funding_ts",
+                (inst_id, start, end),
+            )
+            return list(cur.fetchall())
 
     def funding(self, inst_id: str, start: datetime, end: datetime) -> list[FundingRate]:
         validate_time_range(start, end)
@@ -476,6 +492,8 @@ class MemoryData:
             raise ValueError("行情快照与产品参数的品种不一致")
         self._series = bars
         self._instrument = instrument
+        self.requires_preflight = False
+        self._funding_windows = ()
         self._fundings = normalize_funding(fundings or [])
         self._tiers = [tuple(row) for row in (position_tiers or [])]
         self._execution = execution_bars if execution_bars is not None else (bars if bars.timeframe == "1m" else None)
@@ -505,7 +523,16 @@ class MemoryData:
             tiers = data.position_tiers(inst_id) if hasattr(data, "position_tiers") else []
         else:
             fundings, tiers = [], []
-        return cls(bars, instrument, fundings, tiers, execution_bars=execution, mark_bars=marks)
+        snapshot = cls(bars, instrument, fundings, tiers, execution_bars=execution, mark_bars=marks)
+        snapshot.requires_preflight = getattr(data, "requires_preflight", False)
+        if instrument.is_swap and snapshot.requires_preflight:
+            snapshot._funding_windows = tuple(data.funding_windows(inst_id, start, end))
+        return snapshot
+
+    def funding_windows(self, inst_id, start, end):
+        self.instrument(inst_id)
+        lo, hi = start.timestamp() * 1000, end.timestamp() * 1000
+        return [w for w in self._funding_windows if w[1] > lo and w[0] < hi]
 
     def execution_bars(self, inst_id, start, end):
         self.instrument(inst_id)

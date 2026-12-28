@@ -165,7 +165,7 @@ printf '%s' "$H" | grep -q "\"instance\":\"$(grep '^BTCQ_INSTANCE_ID=' "$CFG/sta
     ok '实例标识一致' || bad '实例标识不一致'
 MIG=$(compose exec -T postgres psql -U btcquant -d btcquant -X -qAt -c \
     "select string_agg(version::text,',' order by version) from public.btcq_schema_migrations" 2>/dev/null)
-[ "$MIG" = "1,2,3" ] && ok "迁移版本 $MIG" || bad "迁移版本异常：$MIG"
+[ "$MIG" = "1,2,3,4,5" ] && ok "迁移版本 $MIG" || bad "迁移版本异常：$MIG"
 curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:$PORT/api/status" | grep -q '"service"' &&
     ok '/api/status 可读' || bad '/api/status 不可读'
 

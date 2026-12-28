@@ -389,8 +389,10 @@ GET /api/search?q=XAU&limit=20
 {"insts":["BTC-USDT","ETH-USDT-SWAP"],"start":1711929600,"end":1712016000}
 ```
 
-- `gaps` 只检查本地已收盘分钟。每个品种返回成交价 `trades`，永续合约另有标记价格 `marks`。`missing` 和 `count` 分别为全部缺失分钟数和缺口段数，`ranges` 列出前 20 段的起止秒数。
-- `batch` 按顺序执行下载。每个服务同时只运行一个任务。传入 `"repair":true` 时重新核对全部缺口并仅补分钟线。单品种下载仍可用 `POST /api/history/download`，请求示例为 `{"inst":"ETH-USDT","start":1711929600,"end":1712016000}`。
+- `gaps` 返回成交价 `trades`，永续另有标记价格 `marks` 和资金费率 `funding`。分钟线的 `missing` 和 `count` 分别是缺失分钟数和缺口段数，`ranges` 列出前 20 段的起止秒数。若已知上市时间，跨上市日会返回 `listed_at` 并从上市分钟开始检查，整段早于上市只返回 `before_listing`。
+- 资金费率的 `missing` 是已发现缺失的结算记录数。`ranges` 中一对相同的时间戳表示一个结算时点。`verified` 表示查询窗口是否连续覆盖请求区间，需同时满足 `verified=true` 和 `missing=0` 才算完整。没有核验依据时不会按固定间隔构造费率。
+- `GET /api/funding/coverage` 接收 `inst`、`start`、`end`（Unix 秒），返回与请求区间相交的核验窗口。每条为 `[结算毫秒, 核验截止毫秒, 本地是否有此费率]`。一条早于起点的记录可证明起点至下一结算点之间没有结算。
+- `batch` 按顺序执行下载。每个服务同时只运行一个任务。传入 `"repair":true` 时重新核对全部缺口，补齐缺失分钟并按需重新拉取资金费率。单品种下载仍可用 `POST /api/history/download`，请求示例为 `{"inst":"ETH-USDT","start":1711929600,"end":1712016000}`。
 - `GET /api/status` 的 `download.items` 提供各品种状态、写入数和消息。单个品种失败后继续下一项。`POST /api/history/cancel` 接受 `{"id":123}`（将 123 替换为实际任务编号），停止当前项和剩余项，保留已写入的数据。重新提交未完成的品种会跳过已完整的分钟。
 - `GET /api/history/ranges` 按结束时间倒序返回可回测的连续成交分钟区间，每项包含品种代码和起止秒数。`POST /api/collection` 接受 `{"inst":"ETH-USDT","enabled":true}`，传 `false` 停止持续采集并保留历史。返回值与 `GET /api/status` 的 `history` 相同。采集选择按数据库保存，覆盖对应品种的 `INSTRUMENTS` 初始配置。
 
@@ -398,7 +400,7 @@ GET /api/search?q=XAU&limit=20
 
 | 字段 | 含义 |
 |---|---|
-| `collected` | 本次请求是否读取本地可回测数据。此字段不保证任意日期的历史都完整 |
+| `collected` | 普通查询表示当前是否持续采集。要求回测数据时表示本地数据可用于回测，仍需核对日期覆盖 |
 | `has_more` | 非空页允许继续向前翻页；为 `false` 时停止，不能按本次返回根数推断历史已到底 |
 | `tick_sz` | 当前产品的价格步长字符串；不可用时为 `null` |
 | `counterpart_available` | 交易所目录是否存在对应现货/永续；目录未加载时可为 `null` |
@@ -447,7 +449,8 @@ data = HttpDataClient(page_size=5000, timeout=30.0, retries=1)
 - `start` / `end` 必须带时区，且 `start < end`，区间为 **`[start, end)`**。
 - 内部按 1m 分页读取，再用 UTC 对齐聚合到 `timeframe`；不会因为单页 5000 根截断长区间。
 - 聚合周期只有在**每个基础分钟都存在、连续、且已收盘**时才是 `is_closed=True`。
-- 数据缺口不会填充；用 `BarSeries.gaps()` 或 `result.gaps` 查看。
+- `HttpDataClient` 与 `DataClient` 分别通过本地服务和 PostgreSQL 的 `market.backtest_candle_1m` 读取已收盘且允许回测的分钟。`MemoryData.load` 会保留来自这些客户端的核验信息。预检在 `on_start` 前执行，历史不完整或请求从上市前开始时给出时间与操作建议。直接构造的自定义数据源和旧归档保留原有行为。
+- 若永续合约开启 `include_funding`，预检会将费率记录与历史分页核验窗口逐一比对。已验证的无结算区间可以正常运行。缺失记录、覆盖无法核实均会停止回测。仅在有意忽略资金费率的实验中使用 `include_funding=False`。
 - 价格、数量全程 `Decimal`。
 
 ```python
@@ -920,7 +923,7 @@ CLI 只读，只走本地 HTTP；不提供运行任意脚本的入口。运行�
   但引擎还没有多品种事件时钟。函数式 API 也一样。
 - **OKX 规则是回测近似，不是撮合所**：永续按 USDT 本位、单向持仓（net）建模；
   不模拟逐仓/组合保证金、借币、期权、post-only/FOK、交易所队列和真实盘口。USDT 模式的历史容量采用 IOC，原生数量模式保留部分成交余单。
-- 独立历史标记分钟用于资金费、权益和强平，成交分钟用于撮合。`mark_price_mode="required"` 禁止缺失和代理；默认 `auto` 完全无标记数据时明示回退，部分缺失报错。保证金阶梯和产品精度仍取服务当前快照。
+- 独立历史标记分钟用于资金费、权益和强平，成交分钟用于撮合。`mark_price_mode="required"` 禁止缺失和代理；默认 `auto` 在本地客户端的分钟回测中要求独立标记价格。仅在明确指定 `trade` 时使用成交价代理。旧归档和自定义数据源沿用原有回退规则。保证金阶梯和产品精度仍取服务当前快照。
 - `execution_mode="auto"` 优先分钟回放；`minute` 要求请求区间分钟连续，`bar` 保留旧周期快照。分钟内用持仓不利方向优先的 OHLC 路径及成交/标记分段对齐假设，不能恢复真实逐笔时序、队列或所有路径最差收益。完整契约见 [事件模型 §5.8](backtest_event_model.md#58-分钟回放与历史标记价格sdk-052)。
 - 现货手续费统一按计价币记账，未模拟交易所买入时从 base 币数量扣费的零钱及精度处理。
 - 期末不强平，永续净值按标记收盘价盯市；显式代理或旧快照按成交收盘价。

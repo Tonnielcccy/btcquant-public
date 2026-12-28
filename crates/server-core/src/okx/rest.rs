@@ -343,13 +343,20 @@ impl OkxRest {
 
         let mut out = Vec::with_capacity(data.len());
         for v in &data {
-            let Some(ft) = opt_i64("fundingTime", v["fundingTime"].as_str())? else {
-                continue;
-            };
+            let ft = opt_i64("fundingTime", v["fundingTime"].as_str())?
+                .ok_or_else(|| AppError::Config("资金费率记录缺少结算时间".into()))?;
+            if v["instId"].as_str().is_some_and(|id| id != inst_id) {
+                return Err(AppError::Config("资金费率记录与请求品种不符".into()));
+            }
             out.push(FundingRecord {
                 inst_id: inst_id.to_string(),
                 funding_ts: ms_to_dt("fundingTime", ft)?,
-                funding_rate: dec("fundingRate", v["fundingRate"].as_str().unwrap_or("0"))?,
+                funding_rate: dec(
+                    "fundingRate",
+                    v["fundingRate"]
+                        .as_str()
+                        .ok_or_else(|| AppError::Config("资金费率记录缺少费率".into()))?,
+                )?,
                 realized_rate: opt_dec("realizedRate", v["realizedRate"].as_str())?,
             });
         }

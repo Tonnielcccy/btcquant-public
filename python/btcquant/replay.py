@@ -10,6 +10,7 @@ from .data import BarSeries, aggregate, normalize_funding
 from .run_logging import record, record_fill, record_order
 from .strategy import Context
 from .timeframes import shift_open
+from .preflight import check_funding, check_prices
 
 
 def _validate(series, inst, label):
@@ -38,7 +39,7 @@ def _fingerprint(series):
     return digest.hexdigest()
 
 
-def run_minute(engine, raw, started, strategy_source):
+def run_minute(engine, raw, started, strategy_source, instrument=None):
     from .engine import BacktestResult, EquityPoint, _bars_per_year
     from .metrics import compute
     from .usdt import UsdtBacktestBroker
@@ -50,6 +51,9 @@ def run_minute(engine, raw, started, strategy_source):
         "1m",
         (b for b in raw if b.is_closed and cfg.start <= b.ts and shift_open(b.ts, "1m") <= cfg.end),
     )
+    preflight = getattr(data, "requires_preflight", False)
+    if preflight:
+        check_prices(cfg, minutes, "1m")
     if not len(minutes):
         raise ValueError("没有完整的分钟成交行情")
     gaps = minutes.gaps()
@@ -61,11 +65,13 @@ def run_minute(engine, raw, started, strategy_source):
     signals = {shift_open(b.ts, cfg.timeframe): b for b in signal_raw if b.is_closed}
     if not signals:
         raise ValueError("没有完整收盘的策略周期 K 线")
-    inst = data.instrument(cfg.inst)
+    inst = instrument or data.instrument(cfg.inst)
     mark_series = None
     if inst.is_swap and cfg.mark_price_mode != "trade":
         fetch = getattr(data, "mark_bars", None)
         mark_series = fetch(cfg.inst, cfg.start, cfg.end) if fetch else None
+        if preflight:
+            check_prices(cfg, mark_series or (), "1m", "标记价格")
     marks_by_ts = {}
     if mark_series is not None and len(mark_series):
         _validate(mark_series, cfg.inst, "标记价格")
@@ -97,6 +103,8 @@ def run_minute(engine, raw, started, strategy_source):
         if inst.is_swap and cfg.include_funding
         else []
     )
+    if preflight:
+        check_funding(data, cfg, fundings)
     if cfg.mark_price_mode == "required" and any(f.ts.second or f.ts.microsecond for f in fundings):
         raise ValueError("资金费结算时刻不在分钟边界，当前历史粒度无法严格定价")
     ctx = Context(broker)

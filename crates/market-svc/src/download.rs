@@ -237,16 +237,14 @@ struct Interval {
 }
 
 async fn ranges(State(st): State<AppState>) -> Result<Json<Vec<Interval>>, Failure> {
-    let tracked: Vec<String> = st.hub.collection_ids(true);
     let rows: Vec<(String,i64,i64)> = sqlx::query_as(
         "WITH minutes AS (
             SELECT inst_id,ts, ts - row_number() OVER (PARTITION BY inst_id ORDER BY ts) * interval '1 minute' AS grp
-            FROM market.saved_candle_1m
-            WHERE is_closed AND (inst_id = ANY($1) OR source='download')
+            FROM market.backtest_candle_1m
         )
         SELECT inst_id, extract(epoch FROM min(ts))::bigint, extract(epoch FROM max(ts))::bigint + 60
         FROM minutes GROUP BY inst_id,grp ORDER BY max(ts) DESC,inst_id LIMIT 201")
-        .bind(tracked).fetch_all(&st.pool).await.map_err(database_error)?;
+        .fetch_all(&st.pool).await.map_err(database_error)?;
     Ok(Json(
         rows.into_iter()
             .map(|(inst, start, end)| Interval { inst, start, end })
@@ -323,6 +321,50 @@ struct GapSummary {
     missing: i64,
     count: usize,
     ranges: Vec<(i64, i64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified: Option<bool>,
+}
+
+// 上市所在的一分钟可以有真实成交。优先使用最新目录，离线时读取本地产品表。
+async fn effective_start(
+    st: &AppState,
+    inst: &str,
+    start: DateTime<Utc>,
+) -> Result<DateTime<Utc>, sqlx::Error> {
+    let listing = match st
+        .hub
+        .instrument(inst)
+        .await
+        .and_then(|item| item.listed_at)
+    {
+        Some(t) => Some(t),
+        None => sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT listed_at FROM market.instrument WHERE inst_id=$1",
+        )
+        .bind(inst)
+        .fetch_optional(&st.pool)
+        .await?
+        .flatten(),
+    };
+    Ok(listing
+        .and_then(|t| DateTime::from_timestamp(t.timestamp().div_euclid(60) * 60, 0))
+        .map_or(start, |t| t.max(start)))
+}
+
+async fn funding_gaps(
+    st: &AppState,
+    inst: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<(bool, Vec<i64>), sqlx::Error> {
+    let windows = static_data::funding_windows(&st.pool, inst, start, end).await?;
+    Ok(static_data::funding_coverage(
+        &windows,
+        start.timestamp_millis(),
+        end.timestamp_millis(),
+    ))
 }
 
 fn trade_series(st: &AppState, inst: &str) -> Series {
@@ -342,6 +384,22 @@ async fn gaps(
     for req in requests {
         let start = DateTime::from_timestamp(req.start, 0).unwrap();
         let end = DateTime::from_timestamp(req.end, 0).unwrap();
+        let start = effective_start(&st, &req.inst, start)
+            .await
+            .map_err(database_error)?;
+        let listed_at = (start.timestamp() > req.start).then_some(start.timestamp());
+        if start >= end {
+            result.push(GapSummary {
+                inst: req.inst,
+                series: "before_listing",
+                missing: 0,
+                count: 0,
+                ranges: vec![],
+                listed_at,
+                verified: None,
+            });
+            continue;
+        }
         for series in [trade_series(&st, &req.inst), Series::Marks] {
             if series == Series::Marks && !req.inst.ends_with("-SWAP") {
                 continue;
@@ -361,11 +419,35 @@ async fn gaps(
                 },
                 missing: list.iter().map(|(a, b)| (*b - *a).num_minutes()).sum(),
                 count: list.len(),
+                listed_at: if series == Series::Marks {
+                    None
+                } else {
+                    listed_at
+                },
+                verified: None,
                 ranges: list
                     .into_iter()
                     .take(20)
                     .map(|(a, b)| (a.timestamp(), b.timestamp()))
                     .collect(),
+            });
+        }
+        if req.inst.ends_with("-SWAP") {
+            let (verified, missing) = funding_gaps(&st, &req.inst, start, end)
+                .await
+                .map_err(database_error)?;
+            result.push(GapSummary {
+                inst: req.inst,
+                series: "funding",
+                missing: missing.len() as i64,
+                count: missing.len(),
+                ranges: missing
+                    .into_iter()
+                    .take(20)
+                    .map(|t| (t / 1000, t / 1000))
+                    .collect(),
+                listed_at: None,
+                verified: Some(verified),
             });
         }
     }
@@ -479,12 +561,13 @@ async fn run(st: &AppState, req: &Request, repair: bool) -> anyhow::Result<Strin
             .instrument(inst)
             .await
             .ok_or_else(|| anyhow::anyhow!("OKX 找不到该现货或永续品种"))?;
-        anyhow::ensure!(
-            !item.listed_at.is_some_and(|t| t >= end),
-            "所选日期早于品种上市时间"
-        );
         store::upsert_instruments(&st.pool, &[item]).await?;
     }
+    let start = effective_start(st, inst, start).await?;
+    anyhow::ensure!(start < end, "所选日期早于品种上市时间，请调整日期");
+    st.link
+        .downloads
+        .update(|p| p.total = (end - start).num_minutes());
     let trades = trade_series(st, inst);
     let trade_result = fill(st, inst, start, end, trades).await;
     // 即使交易所只返回部分分钟，也要按实际覆盖情况关闭已经修好的缺口。
@@ -496,29 +579,27 @@ async fn run(st: &AppState, req: &Request, repair: bool) -> anyhow::Result<Strin
     let mark_result = fill(st, inst, start, end, Series::Marks).await;
     trade_result?;
     mark_result?;
-    if repair {
-        return Ok("成交与标记 K 线已核验".into());
-    }
-    st.link
-        .downloads
-        .update(|p| p.stage = "资金费率与保证金阶梯");
     let rest = &st.hub.rest;
-    static_data::sync_tiers(rest, &st.pool, inst).await?;
-    let mut cursor = end.timestamp_millis();
-    while cursor > start.timestamp_millis() {
-        let mut rows = rest.funding_rate_history(inst, Some(cursor), 100).await?;
-        let Some(first) = rows.first() else { break };
-        let next = first.funding_ts.timestamp_millis();
-        anyhow::ensure!(next < cursor, "资金费率分页没有前进");
-        rows.retain(|r| r.funding_ts >= start && r.funding_ts < end);
-        store::upsert_funding(&st.pool, &rows).await?;
-        cursor = next;
+    st.link.downloads.update(|p| p.stage = "核对资金费率");
+    let (mut verified, mut missing) = funding_gaps(st, inst, start, end).await?;
+    if !verified || !missing.is_empty() {
+        static_data::sync_funding_range(rest, &st.pool, inst, start, end).await?;
+        (verified, missing) = funding_gaps(st, inst, start, end).await?;
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM market.funding_rate WHERE inst_id=$1 AND funding_ts >= $2 AND funding_ts < $3")
-        .bind(inst).bind(start).bind(end).fetch_one(&st.pool).await?;
-    Ok(format!(
-        "成交与标记 K 线已核验。区间内有 {count} 条资金费率，回测前请核对费率覆盖"
-    ))
+    if !repair {
+        st.link.downloads.update(|p| p.stage = "保证金阶梯");
+        static_data::sync_tiers(rest, &st.pool, inst).await?;
+    }
+    anyhow::ensure!(
+        missing.is_empty(),
+        "仍缺 {} 条资金费率，请检查交易所可用历史",
+        missing.len()
+    );
+    anyhow::ensure!(
+        verified,
+        "分钟线已保存，资金费率覆盖尚未核实，请检查交易所可用历史或缩短区间"
+    );
+    Ok("成交、标记价格与资金费率已核验".into())
 }
 
 async fn fill(
@@ -742,6 +823,82 @@ mod tests {
             .unwrap();
         assert_eq!(close().await.unwrap(), 1);
         assert_eq!(scan().await.unwrap().0[0].missing, 2);
+        // 旧版临时 WS 即使在加入采集后也不能出现在 Python/HTTP 的回测视图。
+        let eligible = || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM market.backtest_candle_1m")
+                .fetch_one(&db.pool)
+        };
+        assert_eq!(eligible().await.unwrap(), 3);
+        sqlx::query("UPDATE market.instrument SET listed_at=to_timestamp(1711929672)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let Json(rows) = scan().await.unwrap();
+        assert_eq!(rows[0].listed_at, Some(1711929660));
+        assert_eq!(rows[0].missing, 1);
+        assert_eq!(rows[1].missing, 3);
+        assert_eq!(rows[2].verified, Some(false));
+        sqlx::query("UPDATE market.instrument SET listed_at=to_timestamp(1711929900)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let Json(before) = scan().await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].series, "before_listing");
+        assert_eq!(before[0].missing, 0);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BTCQ_TEST_DATABASE_URL; creates a disposable database"]
+    async fn database_integration_funding_windows_do_not_assume_intervals() {
+        use server_core::types::FundingRecord;
+        let db = db::test_support::TestDatabase::create().await;
+        db::ensure_ready(&db.pool).await.unwrap();
+        let mut st = offline_state();
+        st.pool = db.pool.clone();
+        let inst = "ETH-USDT-SWAP";
+        let at = |n: i64| DateTime::from_timestamp(1711929600 + n * 60, 0).unwrap();
+        let row = |n| FundingRecord {
+            inst_id: inst.to_owned(),
+            funding_ts: at(n),
+            funding_rate: Default::default(),
+            realized_rate: None,
+        };
+        let check = |a, b| funding_gaps(&st, inst, at(a), at(b));
+        store::upsert_funding(&db.pool, &[row(2)]).await.unwrap();
+        assert!(
+            !check(0, 15).await.unwrap().0,
+            "legacy data has no pagination evidence"
+        );
+        store::upsert_funding_page(&db.pool, &[row(7), row(11)], at(15))
+            .await
+            .unwrap();
+        store::upsert_funding_page(&db.pool, &[row(-2), row(2)], at(7))
+            .await
+            .unwrap();
+        assert_eq!(check(0, 15).await.unwrap(), (true, vec![]));
+        assert_eq!(check(3, 7).await.unwrap(), (true, vec![]));
+        assert_eq!(check(0, 16).await.unwrap(), (false, vec![]));
+        assert!(
+            store::upsert_funding_page(&db.pool, &[row(7), row(7)], at(12))
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM market.funding_rate WHERE funding_ts=$1")
+            .bind(at(7))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            check(0, 15).await.unwrap(),
+            (true, vec![at(7).timestamp_millis()])
+        );
+        assert_eq!(check(3, 7).await.unwrap(), (true, vec![]));
+        store::upsert_funding_page(&db.pool, &[row(7)], at(8))
+            .await
+            .unwrap();
+        assert_eq!(check(0, 15).await.unwrap(), (true, vec![]));
         db.close().await;
     }
 

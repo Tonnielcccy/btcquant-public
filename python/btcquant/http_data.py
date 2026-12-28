@@ -30,6 +30,8 @@ class HttpDataClient:
     Notebook 只建一个客户端也能把"服务状态 → 品种 → 行情"查完。
     """
 
+    requires_preflight = True
+
     def __init__(
         self,
         base_url: str | None = None,
@@ -116,6 +118,7 @@ class HttpDataClient:
                 Decimal(str(row["min_sz"])),
                 Decimal(str(row["tick_sz"])),
                 Decimal(str(row["max_lever"])) if row.get("max_lever") is not None else None,
+                int(row["listed_at"]) if row.get("listed_at") is not None else None,
             )
             required = [inst.lot_sz, inst.min_sz, inst.tick_sz]
             if inst.is_swap:
@@ -199,6 +202,12 @@ class HttpDataClient:
         if rows and int(rows[0]["ts"]) == int(ts.timestamp()) and rows[0]["closed"] is True:
             return Decimal(rows[0]["o"])
         return None
+
+    def funding_windows(self, inst_id: str, start: datetime, end: datetime):
+        validate_time_range(start, end)
+        from math import ceil
+        rows = self.api.funding_windows(inst_id, int(start.timestamp()), ceil(end.timestamp()))
+        return [tuple(row) for row in rows]
 
     def funding(
         self, inst_id: str, start: datetime, end: datetime

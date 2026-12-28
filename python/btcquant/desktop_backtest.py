@@ -15,9 +15,10 @@ from time import perf_counter
 from uuid import uuid4
 
 from .broker import Fees
-from .data import TIMEFRAME_MINUTES, BarSeries
+from .data import TIMEFRAME_MINUTES, BarSeries, MemoryData
 from .engine import BacktestConfig, BacktestEngine
 from .http_data import HttpDataClient
+from .preflight import check_listing
 
 UTC = timezone.utc
 
@@ -71,25 +72,6 @@ def validate_request(raw: dict) -> dict:
     return req
 
 
-class _Snapshot:
-    """每次任务只下载一次，运行和报告共用相同的内存快照。"""
-
-    def __init__(self, bars, inst, fundings, tiers):
-        self.series, self.inst, self.fundings, self.tiers = bars, inst, fundings, tiers
-
-    def bars(self, *args):
-        return self.series
-
-    def instrument(self, *args):
-        return self.inst
-
-    def funding(self, *args):
-        return self.fundings
-
-    def position_tiers(self, *args):
-        return self.tiers
-
-
 def run_request(raw: dict, data: HttpDataClient | None = None) -> dict:
     from strategies.ma_cross import MaCrossStrategy
 
@@ -97,17 +79,17 @@ def run_request(raw: dict, data: HttpDataClient | None = None) -> dict:
     data = data or HttpDataClient()
     start, end = parse_time(req["start"]), parse_time(req["end"])
     inst = data.instrument(req["inst"])
+    check_listing(inst, start)
     size, leverage = Decimal(req["size"]), Decimal(req["leverage"])
     if size < inst.min_sz or size % inst.lot_sz:
         raise ValueError(f"下单数量需要 ≥ {inst.min_sz}，且为 {inst.lot_sz} 的整数倍")
     if inst.max_lever is not None and leverage > inst.max_lever:
         raise ValueError(f"杠杆超过产品上限 {inst.max_lever}")
-    raw_bars = data.bars(req["inst"], start, end, req["timeframe"])
+    snapshot = MemoryData.load(data, req["inst"], start, end, req["timeframe"])
+    raw_bars = snapshot.series
     bars = BarSeries(raw_bars.inst, raw_bars.timeframe, (b for b in raw_bars if b.is_closed))
     if len(bars) < req["slow"] + 2:
         raise ValueError(f"完整收盘 K 线只有 {len(bars)} 根，至少需要慢线周期 + 2 = {req['slow'] + 2} 根")
-    fundings = data.funding(req["inst"], start, end) if inst.is_swap else []
-    tiers = data.position_tiers(req["inst"]) if inst.is_swap else []
     fees = Fees(**{
         f"{kind}_{liquidity}": Decimal(req[liquidity])
         for kind in ("spot", "swap") for liquidity in ("maker", "taker")
@@ -121,7 +103,7 @@ def run_request(raw: dict, data: HttpDataClient | None = None) -> dict:
         fast=req["fast"], slow=req["slow"], size=req["size"], inst=req["inst"],
         stop_pct=req["stop"], take_pct=req["take"], tick_size=str(inst.tick_sz),
     )
-    result = BacktestEngine(_Snapshot(raw_bars, inst, fundings, tiers), strategy, cfg).run()
+    result = BacktestEngine(snapshot, strategy, cfg).run()
     report = make_report(result, strategy_name="MaCrossStrategy", config=req)
     report["warnings"].append("示例双均线策略只做多；期末持仓按市值计入净值，未强制平仓。")
     return report
@@ -228,7 +210,7 @@ def make_report(result, *, strategy_name="自定义策略", parameters=None, con
         warnings.append("保证金阶梯与产品精度采用服务当前快照，未按历史版本还原。")
         if summary.get("funding_price_approximations", 0):
             warnings.append(f"有 {summary['funding_price_approximations']} 次持仓资金费缺少结算时刻的分钟价格，采用当时最后已知价格近似。")
-        if not summary["funding_records"]:
+        if cfg.include_funding and not summary.get("funding_verified") and not summary["funding_records"]:
             warnings.append("请求区间没有资金费率记录，本次资金费成本为零，请核查服务数据覆盖。")
         if not summary["tier_records"]:
             warnings.append(f"未使用保证金阶梯，强平检查采用配置维持保证金率 {cfg.maintenance_margin_ratio}。")

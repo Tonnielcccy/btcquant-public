@@ -197,6 +197,7 @@ async fn main() -> anyhow::Result<()> {
             paper: paper.clone(),
         };
         let listener = tokio::net::TcpListener::bind(&cfg.api_bind).await?;
+        startup::save_config(&pool, &cfg.instruments).await?;
         tokio::spawn(api::serve(listener, state, async {
             let _ = shutdown_rx.await;
         }))

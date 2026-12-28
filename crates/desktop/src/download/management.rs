@@ -15,6 +15,16 @@ struct GapSummary {
     missing: i64,
     count: usize,
     ranges: Vec<(i64, i64)>,
+    #[serde(default)]
+    listed_at: Option<i64>,
+    #[serde(default)]
+    verified: Option<bool>,
+}
+
+impl GapSummary {
+    fn needs_repair(&self) -> bool {
+        self.missing > 0 || self.verified == Some(false)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +39,7 @@ impl Scan {
     pub(super) fn incomplete(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for row in &self.rows {
-            if row.missing > 0 && !ids.contains(&row.inst) {
+            if row.needs_repair() && !ids.contains(&row.inst) {
                 ids.push(row.inst.clone());
             }
         }
@@ -179,36 +189,75 @@ impl State {
         compact: bool,
     ) -> Element<'static, Message> {
         let count = scan.incomplete().len();
-        if count == 0 {
-            return group(
-                "检查结果",
-                vec![setting(
-                    "所选范围",
-                    text("分钟数据完整").size(13).color(th::up()).into(),
+        let mut entries = Vec::new();
+        let mut checked = false;
+        for gap in &scan.rows {
+            let before = gap.series == "before_listing";
+            checked |= !before;
+            if let Some(ts) = gap.listed_at {
+                let label = if before {
+                    "所选区间尚未上市".into()
+                } else {
+                    format!("从 {} 起检查", stamp(ts, tz))
+                };
+                entries.push(setting(
+                    &gap.inst,
+                    text(label).size(13).color(th::dim()).into(),
                     compact,
-                )],
-            );
+                ));
+            }
         }
-        let mut entries = vec![setting(
-            &format!("{count} 个品种有缺口"),
-            action(
-                "一键补齐",
-                can_repair.then_some(Msg::Repair),
-                Tone::Secondary,
-            ),
-            compact,
-        )];
-        for (idx, gap) in scan.rows.iter().enumerate().filter(|(_, g)| g.missing > 0) {
+        if count > 0 {
+            entries.insert(
+                0,
+                setting(
+                    &format!("{count} 个品种待补齐或核验"),
+                    action(
+                        "一键补齐",
+                        can_repair.then_some(Msg::Repair),
+                        Tone::Secondary,
+                    ),
+                    compact,
+                ),
+            );
+        } else if checked {
+            entries.push(setting(
+                "可检查区间",
+                text("数据完整").size(13).color(th::up()).into(),
+                compact,
+            ));
+        }
+        for (idx, gap) in scan
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.needs_repair())
+        {
+            if gap.series == "funding" && gap.verified == Some(false) {
+                entries.push(setting(
+                    &format!("{} · 资金费率", gap.inst),
+                    text("覆盖尚未核实").size(13).color(th::warn()).into(),
+                    compact,
+                ));
+                if gap.missing == 0 {
+                    continue;
+                }
+            }
             let expanded = self.expanded_gap == Some(idx);
-            let series = if gap.series == "marks" {
-                "标记价格"
-            } else {
-                "成交价"
+            let funding = gap.series == "funding";
+            let series = match gap.series.as_str() {
+                "marks" => "标记价格",
+                "funding" => "资金费率",
+                _ => "成交价",
             };
             entries.push(setting(
                 &format!("{} · {series}", gap.inst),
                 disclosure(
-                    format!("{} 段 · 缺 {} 分钟", gap.count, gap.missing),
+                    if funding {
+                        format!("缺 {} 条", gap.missing)
+                    } else {
+                        format!("{} 段 · 缺 {} 分钟", gap.count, gap.missing)
+                    },
                     expanded,
                     Msg::GapDetails(idx),
                 ),
@@ -217,7 +266,7 @@ impl State {
             if expanded {
                 let mut lines = iced::widget::column![].spacing(8);
                 for &(start, end) in &gap.ranges {
-                    let interval = if end - start == 60 {
+                    let interval = if funding || end - start == 60 {
                         stamp(start, tz)
                     } else {
                         format!("{} 至 {}", stamp(start, tz), stamp(end - 60, tz))
@@ -227,7 +276,7 @@ impl State {
                 if gap.count > gap.ranges.len() {
                     lines = lines.push(
                         text(format!(
-                            "仅显示前 {} 段，补齐时会检查全部缺口",
+                            "仅显示前 {} 项，补齐时会检查全部缺口",
                             gap.ranges.len()
                         ))
                         .size(13)
@@ -318,6 +367,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlisted_dates_are_skipped_while_unverified_funding_is_actionable() {
+        let rows=serde_json::from_value(serde_json::json!([
+          {"inst":"ETH-USDT","series":"before_listing","missing":0,"count":0,"ranges":[],"listed_at":1711930000},
+          {"inst":"BTC-USDT-SWAP","series":"funding","missing":0,"count":0,"ranges":[],"verified":false}
+        ])).unwrap();
+        let scan = Scan {
+            start: 1711929600,
+            end: 1711929660,
+            tz: 0,
+            rows,
+        };
+        assert_eq!(scan.incomplete(), ["BTC-USDT-SWAP"]);
+    }
 
     #[test]
     fn repair_only_queues_incomplete_symbols_and_rechecks_once() {
