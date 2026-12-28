@@ -4,11 +4,11 @@
 
 **当前源码仅限非商业使用。** 商业使用须另行取得授权。详见 [PolyForm Noncommercial 1.0.0](LICENSE)。
 
-**[下载 Windows x64 预发布版 v0.1.0-rc7](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc7)**　·　[安装步骤](#首次部署)　·　[第一次回测](#跑通第一次回测)　·　[Python SDK](docs/sdk-tutorial.md)　·　[常见问题](#常见问题)
+**[下载 Windows x64 预发布版 v0.1.0-rc8](https://github.com/Tonnielcccy/btcquant-public/releases/tag/v0.1.0-rc8)**　·　[安装步骤](#首次部署)　·　[第一次回测](#跑通第一次回测)　·　[Python SDK](docs/sdk-tutorial.md)　·　[常见问题](#常见问题)
 
-**RC7 优化桌面操作。** 点击左上角 Logo 即可收起或展开侧栏，设置分类使用纯文字，Windows 桌面启动和内置 Python 运行时隐藏终端窗口。
+**RC8 新增数据管理。** 在「设置 → 数据管理」可一次选择最多 50 个品种下载历史行情，检查并补齐缺口，管理持续采集。[查看使用说明](#查看行情和增加回测品种)
 
-**源码版新增数据管理。** 在「设置 → 数据管理」批量下载行情、检查并补齐缺口、管理持续采集。RC7 安装包仍在「设置 → 历史数据」下载单个品种。[查看使用说明](#查看行情和增加回测品种)
+**回测前自动检查数据。** 桌面端与 Python 使用相同的可回测行情。缺口检查会跳过已知上市时间之前的分钟，并核对永续合约的标记价格和资金费率。
 
 > **Windows 预发布版未签名。** Windows 可能提示“未知发布者”或显示 SmartScreen 警告。请从本仓库的 [Releases](https://github.com/Tonnielcccy/btcquant-public/releases) 下载。来源不明或系统报告威胁时，请停止安装。
 
@@ -94,12 +94,12 @@ command -v curl sha256sum
 
 #### 2. 解压完整包
 
-下载 Windows 完整包后，在资源管理器中打开下载目录，在地址栏输入 `powershell` 并回车。下面以 `0.1.0-rc7` 为例，其他版本请把 `$file` 改为发布页上的文件名。默认解压到用户主目录下的 `BTCQuant\app`，需要换盘时修改 `$base`。请在同一窗口依次执行，遇到错误先停下处理。
+下载 Windows 完整包后，在资源管理器中打开下载目录，在地址栏输入 `powershell` 并回车。下面以 `0.1.0-rc8` 为例，其他版本请把 `$file` 改为发布页上的文件名。默认解压到用户主目录下的 `BTCQuant\app`，需要换盘时修改 `$base`。请在同一窗口依次执行，遇到错误先停下处理。
 
 ```powershell
 . {
     $ErrorActionPreference = 'Stop'
-    $file = 'BTCQuant-windows-0.1.0-rc7.tar'
+    $file = 'BTCQuant-windows-0.1.0-rc8.tar'
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw '未找到完整包，请核对下载目录和文件名' }
     $base = Join-Path $HOME 'BTCQuant'
     if (Test-Path -LiteralPath $base) { throw '目标目录已存在，请换一个新的目录' }
@@ -246,7 +246,7 @@ cargo build --locked --release -p desktop
 
 ## 跑通第一次回测
 
-源码和 RC7 的 Windows 包使用同一个[双均线测试策略](python/strategies/ma_cross.py)。它读取 BTC 现货最近四小时的分钟线，跳过最近两分钟。默认初始资金为 10,000 USDT，每次买入 100 USDT。
+源码和 RC8 的 Windows 包使用同一个[双均线测试策略](python/strategies/ma_cross.py)。它读取 BTC 现货最近四小时的分钟线，跳过最近两分钟。默认初始资金为 10,000 USDT，每次买入 100 USDT。
 
 1. 在「回测」页导入安装目录或仓库下的 `python\strategies\ma_cross.py`。
 2. 按 `F5` 运行，完成后打开「回测结果 → 图形复盘」。先核对行情覆盖、订单和费用。快线高于慢线才开仓，区间内可能没有成交。
@@ -273,7 +273,7 @@ cargo build --locked --release -p desktop
 
 在行情页按 `Ctrl+K` 搜索品种，用周期按钮切换时间跨度，点击「指标」调整参数。详见[技术指标](docs/market-indicators.md)。
 
-使用 [RC7 安装包](https://github.com/Tonnielcccy/btcquant-public/tree/v0.1.0-rc7#查看行情和增加回测品种) 时，请在「设置 → 历史数据」下载单个品种。下列操作适用于当前 main 分支构建的桌面端和行情服务。
+以下操作适用于 RC8。使用 [RC7 安装包](https://github.com/Tonnielcccy/btcquant-public/tree/v0.1.0-rc7#查看行情和增加回测品种) 时，请在「设置 → 历史数据」下载单个品种。
 
 打开**设置 → 数据管理**，可搜索现货或永续合约。这里的选择不会切换行情图表。
 
@@ -375,7 +375,7 @@ plt.show()
 | 源码版在 WSL 中找不到 `cargo` | 确认 `BTCQ_WSL_USER` 对应的用户已安装 Rust。若刚通过 rustup 安装，执行 `source "$HOME/.cargo/env"` 后重试 |
 | 找不到 `btcq-server` 或 `BTCQuant.exe` | 发行版请确认下载的是 Windows 完整包并已完成安装。源码版请重新执行对应的编译步骤。`start -Build` 只编译桌面程序，启动时需要已有的 WSL 行情服务程序 |
 | PostgreSQL 启动失败 | 检查 WSL 中的 Docker 是否运行，执行 `.\env\btcq.ps1 logs` 查看数据库日志。源码版还需检查本机 `5432` 端口是否被占用 |
-| 回测提示数据不足或返回 HTTP 503 | 在「设置 → 数据管理」检查并补齐目标区间。RC7 用户可在「设置 → 历史数据」查看已保存区间。持续采集品种请等待历史同步完成 |
+| 回测提示数据不足或返回 HTTP 503 | 在「设置 → 数据管理」检查并补齐目标区间。持续采集品种请等待历史同步完成 |
 
 ## 安全使用与许可
 
