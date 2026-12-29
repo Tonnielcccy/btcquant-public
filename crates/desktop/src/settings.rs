@@ -252,10 +252,11 @@ pub enum Section {
     Workspace,
     Storage,
     System,
+    About,
 }
 
 impl Section {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Accounts,
         Self::Chart,
@@ -263,6 +264,7 @@ impl Section {
         Self::Workspace,
         Self::Storage,
         Self::System,
+        Self::About,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -273,6 +275,7 @@ impl Section {
             Self::Workspace => "研究与运行",
             Self::Storage => "存储与备份",
             Self::System => "连接与诊断",
+            Self::About => "关于",
         }
     }
 }

@@ -14,14 +14,16 @@ pub fn window_icon() -> iced::window::Icon {
     iced::window::icon::from_file_data(LOGO, None).expect("embedded BTCQuant PNG")
 }
 
-fn logo_button(nav_collapsed: bool) -> Element<'static, Message> {
-    // Reuse one texture across title bar redraws.
+pub(crate) fn logo(size: f32) -> Element<'static, Message> {
+    // Share one texture between the title bar and About.
     static HANDLE: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
     let handle = HANDLE.get_or_init(|| image::Handle::from_bytes(LOGO));
+    image(handle.clone()).width(size).height(size).into()
+}
+
+fn logo_button(nav_collapsed: bool) -> Element<'static, Message> {
     let button = motion::button(
-        container(image(handle.clone()).width(24).height(24))
-            .center_x(Fill)
-            .center_y(Fill),
+        container(logo(24.0)).center_x(Fill).center_y(Fill),
         Tone::Ghost,
     )
     .width(th::NAV_W_COLLAPSED)

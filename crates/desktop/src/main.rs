@@ -36,6 +36,7 @@ mod symbol;
 mod theme;
 mod timeframe_picker;
 mod ui;
+mod update_check;
 mod window_chrome;
 
 use market_state::{load_derivs, load_status, load_tail, load_ticker};
@@ -143,6 +144,7 @@ pub(crate) enum Message {
     SaveIndicatorParameters,
     ResetIndicatorParameters,
     Settings(settings::Msg),
+    Updates(update_check::Msg),
     Escape,
     CapturedEscape,
     SaveActive,
@@ -229,6 +231,7 @@ pub(crate) struct App {
     paper_boot: Option<PathBuf>,
     pub(crate) preferences: settings::Settings,
     pub(crate) settings_notice: Option<String>,
+    updates: update_check::State,
     delete_prompt: Option<catalog::DeletePrompt>,
     pub(crate) settings_section: settings::Section,
     pub(crate) settings_return_page: Page,
@@ -310,6 +313,7 @@ impl App {
                 .map(PathBuf::from),
             preferences: settings::Settings::default(),
             settings_notice: None,
+            updates: update_check::State::default(),
             delete_prompt: None,
             settings_section: settings::Section::General,
             settings_return_page: Page::Market,
@@ -1131,6 +1135,7 @@ impl App {
                 Task::none()
             }
             Message::Settings(msg) => self.update_settings(msg),
+            Message::Updates(msg) => self.update_software(msg),
             Message::Resized(size) => {
                 log_line(&format!(
                     "window size={:.0}x{:.0} (逻辑像素)",

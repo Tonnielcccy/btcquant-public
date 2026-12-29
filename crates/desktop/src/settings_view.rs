@@ -13,15 +13,20 @@ use iced::widget::{
 use iced::{Alignment, Border, Element, Fill, Font, Padding};
 
 fn action(label: &str, msg: Msg, quiet: bool) -> Element<'static, Message> {
-    motion::button(
-        text(label.to_owned()).size(12),
+    small_button(
+        label,
         if quiet { Tone::Ghost } else { Tone::Secondary },
+        Some(Message::Settings(msg)),
     )
-    .padding([7, 11])
-    .height(32)
-    .radius(5.0)
-    .on_press(Message::Settings(msg))
-    .into()
+}
+
+fn small_button(label: &str, tone: Tone, message: Option<Message>) -> Element<'static, Message> {
+    motion::button(text(label.to_owned()).size(12), tone)
+        .padding([7, 11])
+        .height(32)
+        .radius(5.0)
+        .on_press_maybe(message)
+        .into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,23 +263,97 @@ fn status(label: &str, color: iced::Color) -> Element<'static, Message> {
     .into()
 }
 
+fn about(app: &App, compact: bool) -> Element<'static, Message> {
+    use crate::update_check::{Link, Msg as Update, State, CURRENT};
+
+    let version = if cfg!(debug_assertions) {
+        "开发版".to_owned()
+    } else if CURRENT.contains("-rc") {
+        format!("预发行版 · v{CURRENT}")
+    } else {
+        format!("v{CURRENT}")
+    };
+    let brand = row![
+        crate::window_chrome::logo(54.0),
+        column![
+            text("BTCQuant").size(21).color(th::text()),
+            text(version).size(13).color(th::dim()),
+        ]
+        .spacing(4)
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
+
+    let open = |link| Some(Message::Updates(Update::Open(link)));
+    let mut actions = row![].align_y(Alignment::Center).spacing(10);
+    let mut check = "检查更新";
+    match &app.updates {
+        State::Idle => {}
+        State::Checking => check = "检查中…",
+        State::Current => actions = actions.push(text("已是最新版").size(12).color(th::dim())),
+        State::Available(v) => {
+            let label = if cfg!(debug_assertions) {
+                "查看发布版"
+            } else {
+                "查看新版"
+            };
+            actions = actions.push(small_button(
+                &format!("{label} v{v}"),
+                Tone::Soft,
+                open(Link::Version(*v)),
+            ));
+        }
+        State::Failed(reason) => {
+            actions = actions.push(text(*reason).size(12).color(th::warn()));
+            check = "重试";
+        }
+    }
+    let actions = actions.push(small_button(
+        check,
+        Tone::Secondary,
+        (!matches!(app.updates, State::Checking)).then_some(Message::Updates(Update::Check)),
+    ));
+    let heading: Element<Message> = if compact {
+        column![brand, actions].spacing(16).into()
+    } else {
+        row![brand, horizontal_space(), actions]
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let link = |name, label, target| {
+        setting(
+            name,
+            small_button(label, Tone::Ghost, open(target)),
+            compact,
+        )
+    };
+    column![
+        heading,
+        group(
+            "相关信息",
+            vec![
+                link("项目主页", "GitHub", Link::Project),
+                link("版本记录", "查看全部版本", Link::Releases),
+                link("许可协议", "PolyForm Noncommercial 1.0.0", Link::License),
+            ]
+        )
+    ]
+    .spacing(24)
+    .into()
+}
+
 fn connection_check(app: &App) -> Element<'static, Message> {
     let checking =
         app.market.service_starting || (app.market.status_loading && app.status.is_some());
-    motion::button(
-        text(if checking {
+    small_button(
+        if checking {
             "检查中…"
         } else {
             "检查连接"
-        })
-        .size(12),
+        },
         Tone::Secondary,
+        (!checking).then_some(Message::Settings(Msg::Check)),
     )
-    .padding([7, 11])
-    .height(32)
-    .radius(5.0)
-    .on_press_maybe((!checking).then_some(Message::Settings(Msg::Check)))
-    .into()
 }
 
 impl App {
@@ -288,6 +367,11 @@ impl App {
         let panel_width = (self.window_size.width - 2.0 * margin).min(920.0);
         let narrow = panel_width < 700.0;
         let nav_width = if narrow { 112.0 } else { 144.0 };
+        let nav_height = if self.window_size.height < 520.0 {
+            34
+        } else {
+            38
+        };
         let padding = if panel_width < 800.0 { 18.0 } else { 24.0 };
         let compact = panel_width - nav_width - 2.0 * padding < 480.0;
 
@@ -301,7 +385,7 @@ impl App {
                 .align_y(Alignment::Center);
             let nav = button(label)
                 .width(Fill)
-                .height(38)
+                .height(nav_height)
                 .padding([8, 12])
                 .on_press(Message::Settings(Msg::Section(section)))
                 .style(move |_, state| button::Style {
@@ -327,6 +411,7 @@ impl App {
             .height(Fill);
 
         let body: Element<'static, Message> = match self.settings_section {
+            Section::About => about(self, compact),
             Section::Accounts => self.paper.account_manager(),
             Section::History => self.history_settings_view(compact),
             Section::General => column![
