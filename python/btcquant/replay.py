@@ -6,11 +6,11 @@ import hashlib
 from time import perf_counter
 
 from .broker import BacktestBroker, Liquidation
-from .data import BarSeries, aggregate, normalize_funding
+from .data import BarSeries, aggregate
+from .preflight import prepare_history
 from .run_logging import record, record_fill, record_order
 from .strategy import Context
 from .timeframes import shift_open
-from .preflight import check_funding, check_prices
 
 
 def _validate(series, inst, label):
@@ -51,11 +51,10 @@ def run_minute(engine, raw, started, strategy_source, instrument=None):
         "1m",
         (b for b in raw if b.is_closed and cfg.start <= b.ts and shift_open(b.ts, "1m") <= cfg.end),
     )
-    preflight = getattr(data, "requires_preflight", False)
-    if preflight:
-        check_prices(cfg, minutes, "1m")
-    if not len(minutes):
+    if not minutes and cfg.execution_mode != "minute" and not getattr(data, "requires_preflight", False):
         raise ValueError("没有完整的分钟成交行情")
+    inst = instrument or data.instrument(cfg.inst)
+    mark_series, fundings = prepare_history(data, cfg, inst, minutes, minute_replay=True)
     gaps = minutes.gaps()
     if cfg.execution_mode == "minute" and (
         gaps or minutes[0].ts != cfg.start or shift_open(minutes[-1].ts, "1m") != cfg.end
@@ -65,13 +64,6 @@ def run_minute(engine, raw, started, strategy_source, instrument=None):
     signals = {shift_open(b.ts, cfg.timeframe): b for b in signal_raw if b.is_closed}
     if not signals:
         raise ValueError("没有完整收盘的策略周期 K 线")
-    inst = instrument or data.instrument(cfg.inst)
-    mark_series = None
-    if inst.is_swap and cfg.mark_price_mode != "trade":
-        fetch = getattr(data, "mark_bars", None)
-        mark_series = fetch(cfg.inst, cfg.start, cfg.end) if fetch else None
-        if preflight:
-            check_prices(cfg, mark_series or (), "1m", "标记价格")
     marks_by_ts = {}
     if mark_series is not None and len(mark_series):
         _validate(mark_series, cfg.inst, "标记价格")
@@ -96,15 +88,6 @@ def run_minute(engine, raw, started, strategy_source, instrument=None):
         tiers={cfg.inst: tiers},
         allow_liquidation=cfg.allow_liquidation,
     )
-    fundings = (
-        normalize_funding(
-            f for f in data.funding(cfg.inst, cfg.start, cfg.end) if cfg.start <= f.ts < cfg.end
-        )
-        if inst.is_swap and cfg.include_funding
-        else []
-    )
-    if preflight:
-        check_funding(data, cfg, fundings)
     if cfg.mark_price_mode == "required" and any(f.ts.second or f.ts.microsecond for f in fundings):
         raise ValueError("资金费结算时刻不在分钟边界，当前历史粒度无法严格定价")
     ctx = Context(broker)

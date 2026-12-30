@@ -15,10 +15,10 @@ from time import perf_counter
 from uuid import uuid4
 
 from .broker import Fees
-from .data import TIMEFRAME_MINUTES, BarSeries, MemoryData
+from .data import TIMEFRAME_MINUTES, MemoryData
 from .engine import BacktestConfig, BacktestEngine
 from .http_data import HttpDataClient
-from .preflight import check_listing
+from .preflight import check_listing, prepare_history
 
 UTC = timezone.utc
 
@@ -86,10 +86,6 @@ def run_request(raw: dict, data: HttpDataClient | None = None) -> dict:
     if inst.max_lever is not None and leverage > inst.max_lever:
         raise ValueError(f"杠杆超过产品上限 {inst.max_lever}")
     snapshot = MemoryData.load(data, req["inst"], start, end, req["timeframe"])
-    raw_bars = snapshot.series
-    bars = BarSeries(raw_bars.inst, raw_bars.timeframe, (b for b in raw_bars if b.is_closed))
-    if len(bars) < req["slow"] + 2:
-        raise ValueError(f"完整收盘 K 线只有 {len(bars)} 根，至少需要慢线周期 + 2 = {req['slow'] + 2} 根")
     fees = Fees(**{
         f"{kind}_{liquidity}": Decimal(req[liquidity])
         for kind in ("spot", "swap") for liquidity in ("maker", "taker")
@@ -99,6 +95,16 @@ def run_request(raw: dict, data: HttpDataClient | None = None) -> dict:
         timeframe=req["timeframe"], fees=fees, leverage=leverage,
         slippage_bps=Decimal(req["slippage_bps"]), participation_cap=Decimal(req["participation"]),
     )
+    closed = sum(b.is_closed for b in snapshot.series)
+    if closed < req["slow"] + 2:
+        # 数据缺口也会导致样本不足。只在提前退出时核验快照，不重复查询行情服务。
+        if snapshot.requires_preflight:
+            minutes = snapshot.execution_bars(cfg.inst, start, end)
+            prepare_history(
+                snapshot, cfg, inst, minutes if minutes is not None else snapshot.series,
+                minute_replay=minutes is not None,
+            )
+        raise ValueError(f"完整收盘 K 线只有 {closed} 根，至少需要慢线周期 + 2 = {req['slow'] + 2} 根")
     strategy = MaCrossStrategy(
         fast=req["fast"], slow=req["slow"], size=req["size"], inst=req["inst"],
         stop_pct=req["stop"], take_pct=req["take"], tick_size=str(inst.tick_sz),

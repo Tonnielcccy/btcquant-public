@@ -18,7 +18,7 @@ from enum import Enum
 from pathlib import Path
 
 _ACTIVE = contextvars.ContextVar("btcquant_trade_log", default=None)
-_OUTPUT = contextvars.ContextVar("btcquant_runtime_log", default=False)
+_OUTPUT = contextvars.ContextVar("btcquant_runtime_log", default=None)
 
 
 def json_value(value):
@@ -161,11 +161,32 @@ def error_context():
 
 
 def append_runtime(folder, message, level="INFO"):
+    _append_lines(folder, [message], level)
+
+
+def _append_lines(folder, lines, level):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     with (folder / "runtime.txt").open("a", encoding="utf-8") as file:
-        file.write(f"{stamp} [{level}] {message}\n")
+        for line in lines:
+            file.write(f"{stamp} [{level}] {line}\n")
+
+
+def log_preflight_errors(lines):
+    """在异常交给策略脚本之前记下明细，即使脚本自行捕获异常也能查到。"""
+    output = _OUTPUT.get()
+    if output is not None:
+        # 桌面任务的 stderr 已指向 runtime.txt，每行都要有 ERROR 标记。
+        for line in lines:
+            output.write(line + "\n")
+        return True
+    folder = os.environ.get("BTCQUANT_REPORT_DIR")
+    if not folder:
+        return False
+    # 独立 SDK 调用只写调用方指定的任务目录。
+    _append_lines(folder, lines, "ERROR")
+    return True
 
 
 class _Output:
@@ -243,7 +264,7 @@ def execution_logging(folder):
         return record
 
     logging.setLogRecordFactory(capture_record)
-    token = _OUTPUT.set(True)
+    token = _OUTPUT.set(sys.stderr)
     try:
         print("任务开始", flush=True)
         yield

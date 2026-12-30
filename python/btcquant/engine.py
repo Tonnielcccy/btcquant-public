@@ -10,9 +10,9 @@ from time import perf_counter
 
 from . import metrics
 from .broker import BacktestBroker, Fees, Fill, Liquidation, Order
-from .data import BarSeries, DataClient, normalize_funding, timeframe_minutes
+from .data import BarSeries, DataClient, timeframe_minutes
+from .preflight import check_listing, prepare_history
 from .strategy import Context, Strategy, validate_strategy_source
-from .preflight import check_funding, check_listing, check_prices
 from .timeframes import calendar_kind, shift_open
 
 ZERO = Decimal(0)
@@ -220,11 +220,10 @@ class BacktestEngine:
                 if b.is_closed and cfg.start <= b.ts and shift_open(b.ts, cfg.timeframe) <= cfg.end
             ),
         )
-        if preflight:
-            check_prices(cfg, bars, cfg.timeframe)
-        if len(bars) == 0:
+        if not bars and not preflight:
             raise ValueError(f"{cfg.inst} 在 {cfg.start}~{cfg.end} 没有完整收盘的 K 线")
         inst = instrument or self.data.instrument(cfg.inst)
+        _, fundings = prepare_history(self.data, cfg, inst, bars, minute_replay=False)
 
         gaps = bars.gaps()
         gap_at = {idx: (s, e, n) for s, e, n, idx in gaps}
@@ -255,16 +254,6 @@ class BacktestEngine:
         ctx = Context(broker)
         ctx._set_now(cfg.start, cfg.initial_cash)
 
-        # 4. 资金费率（只有永续才有）
-        fundings = []
-        if cfg.include_funding and inst.is_swap:
-            fundings = normalize_funding(
-                f
-                for f in self.data.funding(cfg.inst, cfg.start, cfg.end)
-                if cfg.start <= f.ts < cfg.end
-            )
-        if preflight:
-            check_funding(self.data, cfg, fundings)
         fidx = 0
 
         self.strategy.on_start(ctx)

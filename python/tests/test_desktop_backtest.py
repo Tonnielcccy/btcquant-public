@@ -203,6 +203,23 @@ def test_task_rejects_invalid_parameters_before_loading_data(request_data, patch
         validate_request({**request_data, **patch})
 
 
+def test_short_history_reports_missing_minutes_before_sample_size(http_source, request_data, tmp_path):
+    from btcquant.run_logging import execution_logging
+
+    base, bars, _ = http_source
+    data = HttpDataClient(base)
+    end = bars[-1].ts + timedelta(minutes=1)
+    request_data.update(inst="BTC-USDT", size="0.001", start=(end - timedelta(minutes=10)).isoformat())
+    with execution_logging(tmp_path):
+        with pytest.raises(ValueError, match="成交行情缺口"):
+            run_request({**request_data, "end": (end + timedelta(minutes=5)).isoformat()}, data)
+        with pytest.raises(ValueError, match="至少需要慢线周期"):
+            run_request({**request_data, "end": end.isoformat()}, data)
+    text = (tmp_path / "runtime.txt").read_text(encoding="utf-8")
+    assert text.count("应有 15 根 · 实有 10 根 · 缺失 5 根 · 完整率 66.67%") == 1
+    assert text.count("回测数据完整性检查未通过") == 1
+
+
 def test_report_is_repeatable_complete_and_exportable(http_source, request_data, tmp_path):
     base, bars, _ = http_source
     request_data["end"] = (bars[-1].ts + timedelta(minutes=1)).isoformat()
