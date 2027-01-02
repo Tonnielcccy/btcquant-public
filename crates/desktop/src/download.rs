@@ -154,6 +154,10 @@ fn stamp(ts: i64, tz: i32) -> String {
 }
 
 impl State {
+    pub(crate) fn upgrade_busy(&self) -> bool {
+        self.sending || self.scanning || self.changing.is_some()
+    }
+
     pub fn refresh(&mut self) -> Task<Message> {
         self.generation += 1;
         self.loading = true;

@@ -1,4 +1,7 @@
 //! 手动检查公开发布版本。仅在“关于”页面点击检查时联网。
+pub(crate) mod upgrade;
+
+use std::sync::{atomic::AtomicU8, Arc};
 use std::time::Duration;
 
 use iced::Task;
@@ -19,12 +22,20 @@ pub(crate) enum State {
     Checking,
     Current,
     Available(Version),
+    Downloading(Version, Arc<AtomicU8>),
+    Ready(Version, Arc<upgrade::Prepared>),
+    Restarting,
+    DownloadError(Version, String),
     Failed(&'static str),
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Msg {
     Check,
+    Download,
+    Prepared(Version, Result<Arc<upgrade::Prepared>, String>),
+    Restart,
+    Install(iced::window::Id),
     Checked(Result<Option<Version>, &'static str>),
     Open(Link),
 }
@@ -52,7 +63,63 @@ impl Link {
 impl App {
     pub(crate) fn update_software(&mut self, msg: Msg) -> Task<Message> {
         match msg {
-            Msg::Check if !matches!(self.updates, State::Checking) => {
+            Msg::Download => {
+                let v = match &self.updates {
+                    State::Available(v) | State::DownloadError(v, _) if upgrade::supported(*v) => {
+                        *v
+                    }
+                    _ => return Task::none(),
+                };
+                self.settings_notice = None;
+                let progress = Arc::new(AtomicU8::new(0));
+                self.updates = State::Downloading(v, progress.clone());
+                return Task::perform(upgrade::prepare(v, progress), move |r| {
+                    Message::Updates(Msg::Prepared(v, r))
+                });
+            }
+            Msg::Prepared(v, result) if matches!(self.updates, State::Downloading(w, _) if w == v) =>
+            {
+                self.updates = match result {
+                    Ok(package) => State::Ready(v, package),
+                    Err(e) => State::DownloadError(v, e),
+                };
+            }
+            Msg::Restart if matches!(self.updates, State::Ready(..)) => {
+                return iced::window::get_oldest()
+                    .and_then(|id| Task::done(Message::Updates(Msg::Install(id))));
+            }
+            Msg::Install(id) if matches!(self.updates, State::Ready(..)) => {
+                if self.deleting()
+                    || self.script.running()
+                    || self.paper.upgrade_busy()
+                    || self.jupyter.upgrade_busy()
+                    || self.downloads.upgrade_busy()
+                    || self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.download.as_ref())
+                        .is_some_and(|d| d.active())
+                {
+                    self.settings_notice = Some("请先停止运行中的任务并关闭研究文档".into());
+                } else if !self.script.save_editor() {
+                    self.settings_notice = Some("策略保存失败，请先保存再升级".into());
+                } else if let State::Ready(_, package) = &self.updates {
+                    if let Err(reason) = package.start() {
+                        self.settings_notice = Some(reason.into());
+                    } else {
+                        self.updates = State::Restarting;
+                        crate::chart_profile::flush();
+                        crate::persist_settings(self);
+                        return iced::window::close(id);
+                    }
+                }
+            }
+            Msg::Check
+                if !matches!(
+                    self.updates,
+                    State::Checking | State::Downloading(..) | State::Restarting
+                ) =>
+            {
                 self.settings_notice = None;
                 self.updates = State::Checking;
                 return Task::perform(check(), |result| Message::Updates(Msg::Checked(result)));
@@ -365,6 +432,22 @@ mod tests {
             Ok(Some(version("0.1.0-rc8")))
         );
         assert!(atom_releases(b"<invalid").is_err());
+    }
+
+    #[test]
+    fn in_flight_download_ignores_rechecks_and_stale_completions() {
+        let (mut app, _) = App::new();
+        let target = version("0.1.0-rc10");
+        app.updates = State::Downloading(target, Arc::new(AtomicU8::new(20)));
+        let _ = app.update_software(Msg::Check);
+        let _ = app.update_software(Msg::Prepared(version("0.1.0-rc9"), Err("旧任务".into())));
+        assert!(matches!(app.updates, State::Downloading(v, _) if v == target));
+        let _ = app.update_software(Msg::Prepared(target, Err("校验失败".into())));
+        assert!(
+            matches!(&app.updates, State::DownloadError(v, e) if *v == target && e == "校验失败")
+        );
+        let _ = app.update_software(Msg::Restart);
+        assert!(matches!(app.updates, State::DownloadError(..)));
     }
 
     #[test]

@@ -189,6 +189,9 @@ impl State {
     pub fn resume(&mut self) -> Task<Message> {
         self.update(Msg::List)
     }
+    pub(crate) fn upgrade_busy(&self) -> bool {
+        self.running() || self.busy || self.start_job.is_some() || self.closing
+    }
     pub fn running(&self) -> bool {
         self.session.is_some()
     }

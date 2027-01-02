@@ -56,6 +56,11 @@ def main(stage, output):
     runtime = Path("runtime/python312")
     base = list(walk(stage))
     paths = {p: stage / p for p in base}
+    # Both release pipelines use this explicit allowlist.
+    for script in ("upgrade.py", "upgrade_backend.py"):
+        src = repo / "env" / script
+        safe_file(src)
+        paths[Path("env") / script] = src
     # Console launchers in Scripts/ embed the build machine's absolute
     # interpreter path in their Windows exe headers. Packaged runs invoke
     # `python -m ...`; ship the runtime without that directory.

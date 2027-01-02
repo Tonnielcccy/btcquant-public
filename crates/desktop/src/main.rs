@@ -244,6 +244,9 @@ impl App {
         #[cfg(not(test))]
         if let Err(error) = data::prepare() {
             log_line(&format!("数据目录准备失败：{error}"));
+            if update_check::upgrade::is_verifying() {
+                std::process::exit(2);
+            }
         }
         // BTCQ_INST=XAUT-USDT 可以直接以某个标的启动（完整的 instId）。
         // 只做某个品种的人不必每次点一下；自动化验证也靠它进到指定分支。
@@ -769,7 +772,12 @@ impl App {
 
             Message::BarsLoaded(_, _, _, Err(e)) => self.bars_failed(e),
             Message::RetryBars => self.retry_bars(),
-            Message::ServiceReady(result) => self.service_ready(result),
+            Message::ServiceReady(result) => {
+                if result.is_ok() {
+                    update_check::upgrade::acknowledge();
+                }
+                self.service_ready(result)
+            }
             Message::TailLoaded(_, _, _, result) => self.tail_loaded(result),
 
             Message::MoreBars(epoch, inst, tf, res) => self.older_bars(epoch, inst, tf, res),
@@ -2172,6 +2180,18 @@ fn main() -> iced::Result {
     }
 
     // 从安装目录直接启动时也要连接安装时选择的实例。在启动线程前读入。
+    if !update_check::upgrade::allow_start() {
+        #[cfg(windows)]
+        if !cli {
+            rfd::MessageDialog::new()
+                .set_title("BTCQuant")
+                .set_description(
+                    "当前安装正在升级，请稍后重试。如升级曾中断，请运行升级备份目录中的恢复程序。",
+                )
+                .show();
+        }
+        std::process::exit(2);
+    }
     if let Err(error) = service::load_installation() {
         let message = format!("无法读取安装配置，请重新运行 install.ps1：{error}");
         eprintln!("{message}");
@@ -2183,6 +2203,11 @@ fn main() -> iced::Result {
                 .set_description(message)
                 .show();
         }
+        std::process::exit(2);
+    }
+    if update_check::upgrade::is_verifying() && !settings::can_restore_preferences() {
+        // A normal launch tolerates malformed preferences. During an upgrade
+        // silently replacing them with defaults would look like success.
         std::process::exit(2);
     }
     if prepare_data {

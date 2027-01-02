@@ -232,6 +232,13 @@ pub struct ListSorts {
 #[path = "settings_backup.rs"]
 mod backup;
 
+pub(crate) fn can_restore_preferences() -> bool {
+    match std::fs::read(path()) {
+        Ok(raw) => serde_json::from_slice::<Settings>(&raw).is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 fn path() -> PathBuf {
     std::env::var_os("BTCQ_VIEW_CONFIG")
         .map(PathBuf::from)

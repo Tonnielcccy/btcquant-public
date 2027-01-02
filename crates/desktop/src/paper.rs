@@ -864,6 +864,12 @@ impl State {
     pub fn poll_output(&mut self) -> Task<Message> {
         self.update(Msg::Refresh)
     }
+    pub(crate) fn upgrade_busy(&self) -> bool {
+        self.sessions.iter().any(|s| s.running)
+            || self.workers.values().any(|w| w.runner.running())
+            || !self.push_busy.is_empty()
+            || self.service_waiting
+    }
     pub fn shutdown(&mut self) -> Task<()> {
         let ids: Vec<_> = self
             .workers

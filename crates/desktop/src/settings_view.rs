@@ -287,11 +287,16 @@ fn about(app: &App, compact: bool) -> Element<'static, Message> {
     let open = |link| Some(Message::Updates(Update::Open(link)));
     let mut actions = row![].align_y(Alignment::Center).spacing(10);
     let mut check = "检查更新";
+    let mut install = None;
+    let mut note = None;
     match &app.updates {
         State::Idle => {}
         State::Checking => check = "检查中…",
         State::Current => actions = actions.push(text("已是最新版").size(12).color(th::dim())),
         State::Available(v) => {
+            if crate::update_check::upgrade::supported(*v) {
+                install = Some(("下载更新", Update::Download));
+            }
             let label = if cfg!(debug_assertions) {
                 "查看发布版"
             } else {
@@ -303,16 +308,50 @@ fn about(app: &App, compact: bool) -> Element<'static, Message> {
                 open(Link::Version(*v)),
             ));
         }
+        State::Downloading(v, progress) => {
+            let pct = progress.load(std::sync::atomic::Ordering::Relaxed);
+            let status = if pct >= 100 {
+                format!("正在校验 v{v}…")
+            } else {
+                format!("正在下载 v{v} · {pct}%")
+            };
+            actions = actions.push(text(status).size(13).color(th::dim()));
+        }
+        State::DownloadError(v, reason) => {
+            actions = actions.push(small_button(
+                &format!("查看新版 v{v}"),
+                Tone::Ghost,
+                open(Link::Version(*v)),
+            ));
+            note = Some(text(reason.clone()).size(13).color(th::warn()));
+            install = Some(("重新下载", Update::Download));
+        }
+        State::Ready(v, _) => {
+            actions = actions.push(text(format!("v{v} 已就绪")).size(13).color(th::dim()));
+            note = Some(
+                text("升级将重启应用，保留数据和设置。失败时自动回退。")
+                    .size(13)
+                    .color(th::dim()),
+            );
+            install = Some(("重启升级", Update::Restart));
+        }
+        State::Restarting => {
+            actions = actions.push(text("正在重启…").size(13).color(th::dim()));
+        }
         State::Failed(reason) => {
             actions = actions.push(text(*reason).size(12).color(th::warn()));
             check = "重试";
         }
     }
-    let actions = actions.push(small_button(
-        check,
-        Tone::Secondary,
-        (!matches!(app.updates, State::Checking)).then_some(Message::Updates(Update::Check)),
-    ));
+    if let Some((label, msg)) = install {
+        actions = actions.push(small_button(label, Tone::Soft, Some(Message::Updates(msg))));
+    } else if !matches!(app.updates, State::Downloading(..) | State::Restarting) {
+        actions = actions.push(small_button(
+            check,
+            Tone::Secondary,
+            (!matches!(app.updates, State::Checking)).then_some(Message::Updates(Update::Check)),
+        ));
+    }
     let heading: Element<Message> = if compact {
         column![brand, actions].spacing(16).into()
     } else {
@@ -328,7 +367,7 @@ fn about(app: &App, compact: bool) -> Element<'static, Message> {
         )
     };
     column![
-        heading,
+        column![heading].push_maybe(note).spacing(10),
         group(
             "相关信息",
             vec![
